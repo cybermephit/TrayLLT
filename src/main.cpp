@@ -1,0 +1,1144 @@
+#include "config.h"
+#include "energy_driver.h"
+#include "features.h"
+#include "flyout.h"
+#include "listeners.h"
+#include "osd.h"
+#include "smart_fn_lock.h"
+#include "wmi_client.h"
+
+#include <windows.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <algorithm>
+#include <cmath>
+#include <cwchar>
+#include <cstdint>
+
+namespace {
+
+constexpr wchar_t kWindowClass[]     = L"TrayLLTWindowClass";
+constexpr wchar_t kMutexName[]       = L"Local\\TrayLLT_SingleInstance";
+constexpr UINT WM_TRAYICON           = WM_APP + 1;
+constexpr UINT WM_APP_CHECK_LOCK_KEY = WM_APP + 15;
+constexpr UINT WM_APP_CLOSE_MENU     = WM_APP + 16;
+constexpr UINT kTrayIconId           = 1;
+constexpr UINT_PTR kTimerTpRead      = 101;
+
+enum MenuId : UINT {
+    IDM_OPEN_PANEL       = 1000,
+    IDM_ENABLE_SMART     = 1010,
+    IDM_TRIG_CTRL        = 1011,
+    IDM_TRIG_ALT         = 1012,
+    IDM_TRIG_SHIFT       = 1013,
+    IDM_THRESH_0         = 1020,
+    IDM_THRESH_30        = 1021,
+    IDM_THRESH_80        = 1022,
+    IDM_THRESH_180       = 1023,
+
+    IDM_OSD_ENABLE       = 1030,
+    IDM_OSD_LOCK_KEYS    = 1031,
+    IDM_OSD_POS_BR       = 1032,
+    IDM_OSD_POS_BC       = 1033,
+    IDM_OSD_POS_TR       = 1034,
+    IDM_OSD_POS_TC       = 1035,
+    IDM_ALLOW_BATT_PERF  = 1040,
+    IDM_SYNC_WIN_POWER   = 1041,
+
+    IDM_PROBE_DIALOG     = 1050,
+    IDM_RUN_STARTUP      = 1051,
+    IDM_OPEN_INI         = 1052,
+    IDM_EXIT             = 1099,
+};
+
+struct AppState {
+    HINSTANCE hInst = nullptr;
+    AppConfig cfg;
+    MachineSummary machine;
+    EnergyDriverClient driver;
+    WmiClient wmi;
+    FeatureManager features{driver, wmi, machine};
+    SmartFnLockEngine engine{driver};
+    HardwareListeners listeners{wmi};
+    OsdPopup osd;
+    FlyoutWindow flyout;
+    FeatureSnapshot snap{};
+
+    HWND hwnd = nullptr;
+    HHOOK kbHook = nullptr;
+    HICON trayIcon = nullptr;
+    UINT wmTaskbarCreated = 0;
+    bool trayAdded = false;
+    int suppressWinKeyOsd = 0;
+    ULONGLONG lastMicHotkeyTick = 0;
+    bool lastCapsLockOn = false;
+    bool lastNumLockOn = false;
+    bool inContextMenu = false;
+};
+
+AppState* g_app = nullptr;
+
+bool IsTaskbarLightTheme() {
+    DWORD val = 0;
+    DWORD bytes = sizeof(val);
+    if (RegGetValueW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            L"SystemUsesLightTheme",
+            RRF_RT_REG_DWORD,
+            nullptr,
+            &val,
+            &bytes) == ERROR_SUCCESS) {
+        return val != 0;
+    }
+    return false;
+}
+
+float DistPointToSeg(float px, float py, float ax, float ay, float bx, float by) {
+    float vx = bx - ax;
+    float vy = by - ay;
+    float wx = px - ax;
+    float wy = py - ay;
+    float c1 = vx * wx + vy * wy;
+    if (c1 <= 0.0f) return std::hypotf(px - ax, py - ay);
+    float c2 = vx * vx + vy * vy;
+    if (c2 <= c1) return std::hypotf(px - bx, py - by);
+    float t = c1 / c2;
+    return std::hypotf(px - (ax + t * vx), py - (ay + t * vy));
+}
+
+HICON CreateBorderlessTrayIcon(int size) {
+    if (size < 16) size = 16;
+
+    BITMAPV5HEADER bi{};
+    bi.bV5Size = sizeof(BITMAPV5HEADER);
+    bi.bV5Width = size;
+    bi.bV5Height = -size;
+    bi.bV5Planes = 1;
+    bi.bV5BitCount = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask   = 0x00FF0000;
+    bi.bV5GreenMask = 0x0000FF00;
+    bi.bV5BlueMask  = 0x000000FF;
+    bi.bV5AlphaMask = 0xFF000000;
+
+    HDC screenDc = GetDC(nullptr);
+    void* bits = nullptr;
+    HBITMAP colorBmp = CreateDIBSection(screenDc, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, screenDc);
+    if (!colorBmp || !bits) {
+        if (colorBmp) DeleteObject(colorBmp);
+        return nullptr;
+    }
+
+    bool lightTaskbar = IsTaskbarLightTheme();
+    uint8_t r = lightTaskbar ? 24 : 244;
+    uint8_t g = lightTaskbar ? 24 : 244;
+    uint8_t b = lightTaskbar ? 27 : 245;
+
+    uint32_t* px = static_cast<uint32_t*>(bits);
+    const float invSize = 1.0f / static_cast<float>(size);
+
+    // Borderless "L" + dot matching TrayLLT silhouette without outer box.
+    const float left   = 0.23f;
+    const float right  = 0.77f;
+    const float top    = 0.19f;
+    const float bottom = 0.79f;
+    const float strokeR = 0.095f;
+    const float dotX   = 0.72f;
+    const float dotY   = 0.25f;
+    const float dotR   = 0.115f;
+
+    for (int y = 0; y < size; ++y) {
+        for (int x = 0; x < size; ++x) {
+            int hits = 0;
+            for (int sy = 0; sy < 4; ++sy) {
+                float ny = (static_cast<float>(y) + (static_cast<float>(sy) + 0.5f) * 0.25f) * invSize;
+                for (int sx = 0; sx < 4; ++sx) {
+                    float nx = (static_cast<float>(x) + (static_cast<float>(sx) + 0.5f) * 0.25f) * invSize;
+                    float dVert  = DistPointToSeg(nx, ny, left, top, left, bottom);
+                    float dHoriz = DistPointToSeg(nx, ny, left, bottom, right, bottom);
+                    float dDot   = std::hypotf(nx - dotX, ny - dotY);
+                    if (dVert <= strokeR || dHoriz <= strokeR || dDot <= dotR) {
+                        ++hits;
+                    }
+                }
+            }
+            uint8_t alpha = static_cast<uint8_t>((hits * 255 + 8) / 16);
+            px[y * size + x] = (static_cast<uint32_t>(alpha) << 24) |
+                               (static_cast<uint32_t>(r) << 16) |
+                               (static_cast<uint32_t>(g) << 8) |
+                               static_cast<uint32_t>(b);
+        }
+    }
+
+    HBITMAP maskBmp = CreateBitmap(size, size, 1, 1, nullptr);
+    ICONINFO ii{};
+    ii.fIcon = TRUE;
+    ii.hbmMask = maskBmp;
+    ii.hbmColor = colorBmp;
+    HICON icon = CreateIconIndirect(&ii);
+
+    DeleteObject(maskBmp);
+    DeleteObject(colorBmp);
+    return icon;
+}
+
+void EnableDarkMenus() {
+    HMODULE hUx = LoadLibraryW(L"uxtheme.dll");
+    if (!hUx) return;
+    using PfnSetPreferredAppMode = int(WINAPI*)(int);
+    using PfnFlushMenuThemes = void(WINAPI*)();
+    auto pSet = reinterpret_cast<PfnSetPreferredAppMode>(GetProcAddress(hUx, MAKEINTRESOURCEA(135)));
+    auto pFlush = reinterpret_cast<PfnFlushMenuThemes>(GetProcAddress(hUx, MAKEINTRESOURCEA(136)));
+    if (pSet) pSet(2 /*ForceDark*/);
+    if (pFlush) pFlush();
+}
+
+bool IsPointInsidePopupMenu(POINT pt) {
+    HWND hMenu = nullptr;
+    while ((hMenu = FindWindowExW(nullptr, hMenu, L"#32768", nullptr)) != nullptr) {
+        if (!IsWindowVisible(hMenu)) continue;
+        RECT rc{};
+        if (GetWindowRect(hMenu, &rc) && PtInRect(&rc, pt)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+LRESULT CALLBACK ContextMenuMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode == HC_ACTION && g_app && g_app->inContextMenu) {
+        if (wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN ||
+            wParam == WM_NCLBUTTONDOWN || wParam == WM_NCRBUTTONDOWN) {
+            const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+            if (!IsPointInsidePopupMenu(ms->pt)) {
+                PostMessageW(g_app->hwnd, WM_APP_CLOSE_MENU, 0, 0);
+            }
+        }
+    }
+    return CallNextHookEx(nullptr, nCode, wParam, lParam);
+}
+
+void RebuildTrayIcon(AppState& app) {
+    HICON newIcon = CreateBorderlessTrayIcon(GetSystemMetrics(SM_CXSMICON));
+    if (newIcon) {
+        if (app.trayIcon) DestroyIcon(app.trayIcon);
+        app.trayIcon = newIcon;
+    }
+}
+
+void WriteConsoleLine(HANDLE hOut, const wchar_t* text) {
+    if (!hOut || hOut == INVALID_HANDLE_VALUE || !text) return;
+    DWORD mode = 0;
+    if (GetConsoleMode(hOut, &mode)) {
+        DWORD written = 0;
+        WriteConsoleW(hOut, text, static_cast<DWORD>(wcslen(text)), &written, nullptr);
+    } else {
+        char utf8[2048] = {};
+        int bytes = WideCharToMultiByte(CP_UTF8, 0, text, -1, utf8, sizeof(utf8), nullptr, nullptr);
+        if (bytes > 1) {
+            DWORD written = 0;
+            WriteFile(hOut, utf8, static_cast<DWORD>(bytes - 1), &written, nullptr);
+        }
+    }
+}
+
+void ShowAppOsd(AppState& app, OsdIcon icon, const wchar_t* text) {
+    if (!app.cfg.showNotifications) return;
+    app.osd.Show(icon, text, app.cfg.notificationDurationMs, app.cfg.notificationPosition);
+}
+
+OsdIcon IconForPowerMode(PowerModeState m) {
+    switch (m) {
+        case PowerModeState::Quiet:       return OsdIcon::PowerQuiet;
+        case PowerModeState::Performance: return OsdIcon::PowerPerformance;
+        case PowerModeState::Extreme:     return OsdIcon::PowerExtreme;
+        default:                          return OsdIcon::PowerBalance;
+    }
+}
+
+void RefreshSnapshotAndFlyout(AppState& app) {
+    app.snap = app.features.ReadSnapshot(app.engine.IsDriverConnected(), app.engine.IsCachedFnLockOn());
+    app.flyout.UpdateState(app.snap, app.cfg, app.engine.IsOverridden(), app.engine.IsDriverConnected());
+}
+
+void UpdateTrayIcon(AppState& app, bool modifyOnly) {
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = app.hwnd;
+    nid.uID = kTrayIconId;
+    nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
+    nid.uCallbackMessage = WM_TRAYICON;
+    nid.hIcon = app.trayIcon;
+
+    const wchar_t* smartStr = !app.engine.IsDriverConnected()
+        ? L"No Driver"
+        : (app.cfg.smartFnEnabled ? L"On" : L"Off");
+    const wchar_t* fnStr = app.engine.IsOverridden()
+        ? L"Hold Off"
+        : (app.engine.IsCachedFnLockOn() ? L"On" : L"Off");
+
+    if (app.features.Capabilities().powerMode) {
+        swprintf_s(nid.szTip, 128, L"TrayLLT | %ls | FnLock: %ls | SmartFn: %ls",
+                   FeatureManager::PowerModeLabel(app.snap.powerMode), fnStr, smartStr);
+    } else {
+        swprintf_s(nid.szTip, 128, L"TrayLLT | FnLock: %ls | SmartFn: %ls", fnStr, smartStr);
+    }
+
+    DWORD msg = (modifyOnly && app.trayAdded) ? NIM_MODIFY : NIM_ADD;
+    if (Shell_NotifyIconW(msg, &nid)) {
+        app.trayAdded = true;
+    } else if (modifyOnly && Shell_NotifyIconW(NIM_ADD, &nid)) {
+        app.trayAdded = true;
+    }
+}
+
+void RemoveTrayIcon(AppState& app) {
+    if (!app.trayAdded) return;
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = app.hwnd;
+    nid.uID = kTrayIconId;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    app.trayAdded = false;
+}
+
+void FormatProbeSummary(AppState& app, wchar_t* outBuf, size_t cap, bool includeBenchmark) {
+    const FeatureCapabilities& c = app.features.Capabilities();
+    const FeatureSnapshot& s = app.snap;
+
+    const wchar_t* tpBackend = (c.touchpad == TouchpadBackend::Precision) ? L"Precision"
+        : (c.touchpad == TouchpadBackend::Wmi) ? L"WMI" : L"Unsupported";
+    const wchar_t* ibBackend = (c.instantBoot == InstantBootBackend::Capability) ? L"Capability"
+        : (c.instantBoot == InstantBootBackend::Flags) ? L"Flags" : L"Unsupported";
+    const wchar_t* fsBackend = (c.flipToStart == FlipToStartBackend::Capability) ? L"Capability"
+        : (c.flipToStart == FlipToStartBackend::Uefi) ? L"UEFI" : L"Unsupported";
+    const wchar_t* igpuBackend = (c.igpuBackend == IgpuBackend::Capability) ? L"Capability"
+        : (c.igpuBackend == IgpuBackend::Flags) ? L"Flags"
+        : (c.igpuBackend == IgpuBackend::Gamezone) ? L"GameZone" : L"Unsupported";
+
+    wchar_t bmBuf[256] = {};
+    if (includeBenchmark) {
+        DriverBenchmarkResult bm = app.driver.RunBenchmark(10);
+        if (bm.ok) {
+            swprintf_s(bmBuf, 256,
+                       L"\r\nDriver IOCTL Benchmark (10x):\r\n"
+                       L"  Read : min %.3f ms | avg %.3f ms | max %.3f ms\r\n"
+                       L"  Write: min %.3f ms | avg %.3f ms | max %.3f ms\r\n",
+                       bm.readMinMs, bm.readAvgMs, bm.readMaxMs,
+                       bm.writeMinMs, bm.writeAvgMs, bm.writeMaxMs);
+        }
+    }
+
+    swprintf_s(outBuf, cap,
+               L"Machine: %ls | Family: %ls\r\n"
+               L"Admin: %ls | EnergyDrv: %ls | WMI GameZone: %ls | FnLock Inverted: %ls\r\n\r\n"
+               L"Microphone      : %ls\r\n"
+               L"Touchpad Lock   : %ls (%ls)\r\n"
+               L"Fn Lock         : %ls\r\n"
+               L"Windows Key Lock: %ls\r\n"
+               L"Power Mode      : %ls (%d modes)\r\n"
+               L"Battery Mode    : %ls\r\n"
+               L"Night Charge    : %ls\r\n"
+               L"Always on USB   : %ls\r\n"
+               L"Instant Boot    : %ls (%ls)\r\n"
+               L"Flip To Start   : %ls (%ls)\r\n"
+               L"GPU Working Mode: %ls (GSync=%ls, iGPU=%ls, UMA=%ls)\r\n"
+               L"%ls",
+               app.machine.productName[0] ? app.machine.productName : L"(unknown)",
+               app.machine.family[0] ? app.machine.family : L"(unknown)",
+               IsUserAnAdmin() ? L"Yes" : L"No",
+               c.energyDriver ? L"Connected" : L"Unavailable",
+               c.wmiGameZone ? L"Available" : L"Unavailable",
+               app.driver.IsInverted() ? L"Yes" : L"No",
+               c.microphone ? (s.micOn ? L"On" : L"Muted") : L"Unsupported",
+               c.touchpad != TouchpadBackend::None ? (s.touchpadLocked ? L"Locked" : L"Unlocked") : L"Unsupported",
+               tpBackend,
+               c.fnLock ? (s.fnLockOn ? L"On" : L"Off") : L"Unsupported",
+               c.winKeyLock ? (s.winKeyLocked ? L"Locked" : L"Unlocked") : L"Unsupported",
+               c.powerMode ? FeatureManager::PowerModeLabel(s.powerMode) : L"Unsupported",
+               c.powerModeCount,
+               c.batteryMode ? FeatureManager::BatteryModeLabel(s.batteryMode) : L"Unsupported",
+               c.nightCharge ? (s.nightChargeOn ? L"On" : L"Off") : L"Unsupported",
+               c.alwaysOnUsb ? FeatureManager::AlwaysOnUsbLabel(s.alwaysOnUsb) : L"Unsupported",
+               c.instantBoot != InstantBootBackend::None ? FeatureManager::InstantBootLabel(s.instantBoot) : L"Unsupported",
+               ibBackend,
+               c.flipToStart != FlipToStartBackend::None ? (s.flipToStartOn ? L"On" : L"Off") : L"Unsupported",
+               fsBackend,
+               c.IsGpuModeSupported() ? FeatureManager::GpuModeLabel(s.gpuMode) : L"Unsupported",
+               c.gsyncSupported ? L"Yes" : L"No",
+               igpuBackend,
+               c.biosUmaSupported ? L"Yes" : L"No",
+               bmBuf);
+}
+
+int RunProbeCli() {
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    bool attached = false;
+    if (!hOut || hOut == INVALID_HANDLE_VALUE || GetFileType(hOut) == FILE_TYPE_UNKNOWN) {
+        attached = AttachConsole(ATTACH_PARENT_PROCESS) != FALSE;
+        hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    }
+
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    CoInitializeSecurity(nullptr, -1, nullptr, nullptr,
+                         RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE,
+                         nullptr, EOAC_NONE, nullptr);
+
+    AppState probeApp;
+    probeApp.cfg = LoadConfig();
+    probeApp.machine = DetectMachineSummary();
+    bool inverted = (probeApp.cfg.invertHardwareState == 1) ||
+                    (probeApp.cfg.invertHardwareState == -1 && probeApp.machine.autoInverted);
+    probeApp.driver.SetInverted(inverted);
+    probeApp.features.DetectCapabilities();
+    probeApp.snap = probeApp.features.ReadSnapshot(false, false);
+
+    wchar_t report[2048] = {};
+    FormatProbeSummary(probeApp, report, 2048, true);
+    WriteConsoleLine(hOut, L"TrayLLT Hardware Probe\r\n======================\r\n");
+    WriteConsoleLine(hOut, report);
+
+    if (attached) FreeConsole();
+    CoUninitialize();
+    return 0;
+}
+
+void HandleFlyoutToggle(void* user, FlyoutRowId id) {
+    auto& app = *static_cast<AppState*>(user);
+    bool ok = false;
+
+    switch (id) {
+        case FlyoutRowId::Microphone: {
+            bool target = !app.snap.micOn;
+            ok = app.features.SetMicrophoneOn(target);
+            if (ok) {
+                app.snap.micOn = target;
+                ShowAppOsd(app, target ? OsdIcon::MicOn : OsdIcon::MicOff,
+                           target ? L"Microphone On" : L"Microphone Muted");
+            }
+            break;
+        }
+        case FlyoutRowId::TouchpadLock: {
+            bool target = !app.snap.touchpadLocked;
+            ok = app.features.SetTouchpadLocked(target);
+            if (ok) {
+                app.snap.touchpadLocked = target;
+                ShowAppOsd(app, target ? OsdIcon::TouchpadOff : OsdIcon::TouchpadOn,
+                           target ? L"Touchpad Locked" : L"Touchpad Unlocked");
+            }
+            break;
+        }
+        case FlyoutRowId::FnLock: {
+            bool target = !app.snap.fnLockOn;
+            ok = app.driver.SetFnLockState(target);
+            if (ok) {
+                app.engine.NotifyExternalFnLockChange(target);
+                app.snap.fnLockOn = target;
+                ShowAppOsd(app, target ? OsdIcon::FnLockOn : OsdIcon::FnLockOff,
+                           target ? L"Fn Lock On" : L"Fn Lock Off");
+            }
+            break;
+        }
+        case FlyoutRowId::WinKeyLock: {
+            bool target = !app.snap.winKeyLocked;
+            app.suppressWinKeyOsd++;
+            ok = app.features.SetWinKeyLocked(target);
+            if (ok) {
+                app.snap.winKeyLocked = target;
+                ShowAppOsd(app, target ? OsdIcon::WinKeyOn : OsdIcon::WinKeyOff,
+                           target ? L"Windows Key Locked" : L"Windows Key Unlocked");
+            } else if (app.suppressWinKeyOsd > 0) {
+                app.suppressWinKeyOsd--;
+            }
+            break;
+        }
+        case FlyoutRowId::NightCharge: {
+            bool target = !app.snap.nightChargeOn;
+            ok = app.features.SetNightChargeOn(target);
+            if (ok) {
+                app.snap.nightChargeOn = target;
+                ShowAppOsd(app, OsdIcon::NightCharge,
+                           target ? L"Overnight Charging On" : L"Overnight Charging Off");
+            }
+            break;
+        }
+        case FlyoutRowId::FlipToStart: {
+            bool target = !app.snap.flipToStartOn;
+            ok = app.features.SetFlipToStartOn(target);
+            if (ok) {
+                app.snap.flipToStartOn = target;
+                ShowAppOsd(app, OsdIcon::FlipToStart,
+                           target ? L"Flip To Start On" : L"Flip To Start Off");
+            }
+            break;
+        }
+        case FlyoutRowId::SmartFnLock: {
+            app.cfg.smartFnEnabled = !app.cfg.smartFnEnabled;
+            SaveConfig(app.cfg);
+            app.engine.ApplyConfig(app.cfg);
+            ok = true;
+            ShowAppOsd(app, app.cfg.smartFnEnabled ? OsdIcon::FnLockOn : OsdIcon::FnLockOff,
+                       app.cfg.smartFnEnabled ? L"Smart Fn Lock On" : L"Smart Fn Lock Off");
+            break;
+        }
+        default:
+            break;
+    }
+
+    if (ok) {
+        app.flyout.UpdateState(app.snap, app.cfg, app.engine.IsOverridden(), app.engine.IsDriverConnected());
+        UpdateTrayIcon(app, true);
+    } else {
+        ShowAppOsd(app, OsdIcon::Warning, L"Failed to apply setting");
+        RefreshSnapshotAndFlyout(app);
+    }
+}
+
+void HandleFlyoutSelectOption(void* user, FlyoutRowId id, int optionValue) {
+    auto& app = *static_cast<AppState*>(user);
+    wchar_t osdMsg[128] = {};
+
+    switch (id) {
+        case FlyoutRowId::PowerMode: {
+            auto target = static_cast<PowerModeState>(optionValue);
+            FeatureSetStatus st = app.features.SetPowerMode(target, app.cfg);
+            if (st == FeatureSetStatus::Ok) {
+                app.snap.powerMode = target;
+                ShowAppOsd(app, IconForPowerMode(target), FeatureManager::PowerModeLabel(target));
+            } else if (st == FeatureSetStatus::AcRequired) {
+                ShowAppOsd(app, OsdIcon::Warning, L"Plug in AC adapter for this mode");
+            } else {
+                ShowAppOsd(app, OsdIcon::Warning, L"Failed to set Power Mode");
+            }
+            break;
+        }
+        case FlyoutRowId::BatteryMode: {
+            auto target = static_cast<BatteryModeState>(optionValue);
+            if (app.features.SetBatteryMode(target)) {
+                app.snap.batteryMode = target;
+                swprintf_s(osdMsg, 128, L"Battery: %ls", FeatureManager::BatteryModeLabel(target));
+                ShowAppOsd(app, OsdIcon::Battery, osdMsg);
+            } else {
+                ShowAppOsd(app, OsdIcon::Warning, L"Failed to set Battery Mode");
+            }
+            break;
+        }
+        case FlyoutRowId::AlwaysOnUsb: {
+            auto target = static_cast<AlwaysOnUsbState>(optionValue);
+            if (app.features.SetAlwaysOnUsb(target)) {
+                app.snap.alwaysOnUsb = target;
+                swprintf_s(osdMsg, 128, L"Always on USB: %ls", FeatureManager::AlwaysOnUsbLabel(target));
+                ShowAppOsd(app, OsdIcon::Usb, osdMsg);
+            } else {
+                ShowAppOsd(app, OsdIcon::Warning, L"Failed to set Always on USB");
+            }
+            break;
+        }
+        case FlyoutRowId::InstantBoot: {
+            auto target = static_cast<InstantBootState>(optionValue);
+            if (app.features.SetInstantBoot(target)) {
+                app.snap.instantBoot = target;
+                swprintf_s(osdMsg, 128, L"Instant Boot: %ls", FeatureManager::InstantBootLabel(target));
+                ShowAppOsd(app, OsdIcon::InstantBoot, osdMsg);
+            } else {
+                ShowAppOsd(app, OsdIcon::Warning, L"Failed to set Instant Boot");
+            }
+            break;
+        }
+        case FlyoutRowId::GpuWorkingMode: {
+            auto target = static_cast<GpuWorkingModeState>(optionValue);
+            FeatureSetStatus st = app.features.SetGpuWorkingMode(target);
+            if (st == FeatureSetStatus::Ok) {
+                app.snap.gpuMode = target;
+                swprintf_s(osdMsg, 128, L"GPU Mode: %ls", FeatureManager::GpuModeLabel(target));
+                ShowAppOsd(app, OsdIcon::GpuMode, osdMsg);
+            } else if (st == FeatureSetStatus::RebootRequired) {
+                app.snap.gpuMode = target;
+                swprintf_s(osdMsg, 128, L"GPU Mode: %ls (Reboot required)", FeatureManager::GpuModeLabel(target));
+                ShowAppOsd(app, OsdIcon::GpuMode, osdMsg);
+            } else if (st == FeatureSetStatus::DgpuActiveWarning) {
+                ShowAppOsd(app, OsdIcon::Warning, L"Close apps using dGPU first");
+            } else {
+                ShowAppOsd(app, OsdIcon::Warning, L"Failed to change GPU Mode");
+            }
+            break;
+        }
+        default:
+            break;
+    }
+
+    app.flyout.UpdateState(app.snap, app.cfg, app.engine.IsOverridden(), app.engine.IsDriverConnected());
+    UpdateTrayIcon(app, true);
+}
+
+void ShowContextMenu(AppState& app, POINT pt) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+
+    wchar_t header[128] = {};
+    swprintf_s(header, 128, L"TrayLLT (%ls)",
+               app.machine.productName[0] ? app.machine.productName : L"Lenovo");
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, header);
+    AppendMenuW(menu, MF_STRING, IDM_OPEN_PANEL, L"Open Quick Panel");
+    SetMenuDefaultItem(menu, IDM_OPEN_PANEL, FALSE);
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+
+    if (HMENU smartSub = CreatePopupMenu()) {
+        AppendMenuW(smartSub, MF_STRING | (app.cfg.smartFnEnabled ? MF_CHECKED : MF_UNCHECKED),
+                    IDM_ENABLE_SMART, L"Enable Smart Fn Lock");
+        AppendMenuW(smartSub, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(smartSub, MF_STRING | (app.cfg.triggerCtrl ? MF_CHECKED : MF_UNCHECKED),
+                    IDM_TRIG_CTRL, L"Trigger: Ctrl");
+        AppendMenuW(smartSub, MF_STRING | (app.cfg.triggerAlt ? MF_CHECKED : MF_UNCHECKED),
+                    IDM_TRIG_ALT, L"Trigger: Alt");
+        AppendMenuW(smartSub, MF_STRING | (app.cfg.triggerShift ? MF_CHECKED : MF_UNCHECKED),
+                    IDM_TRIG_SHIFT, L"Trigger: Shift");
+
+        if (HMENU threshSub = CreatePopupMenu()) {
+            auto addThresh = [&](UINT id, const wchar_t* label, int val) {
+                AppendMenuW(threshSub, MF_STRING | (app.cfg.holdThresholdMs == val ? MF_CHECKED : MF_UNCHECKED), id, label);
+            };
+            addThresh(IDM_THRESH_0,   L"0 ms (Instant)",     0);
+            addThresh(IDM_THRESH_30,  L"30 ms (Ultra Fast)", 30);
+            addThresh(IDM_THRESH_80,  L"80 ms (Balanced)",   80);
+            addThresh(IDM_THRESH_180, L"180 ms (LLT Default)", 180);
+            AppendMenuW(smartSub, MF_POPUP, reinterpret_cast<UINT_PTR>(threshSub), L"Hold Threshold");
+        }
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(smartSub), L"Smart Fn Lock");
+    }
+
+    if (HMENU osdSub = CreatePopupMenu()) {
+        AppendMenuW(osdSub, MF_STRING | (app.cfg.showNotifications ? MF_CHECKED : MF_UNCHECKED),
+                    IDM_OSD_ENABLE, L"Show OSD Notifications");
+        AppendMenuW(osdSub, MF_STRING | (app.cfg.capsNumLockNotifications ? MF_CHECKED : MF_UNCHECKED),
+                    IDM_OSD_LOCK_KEYS, L"Caps Lock & Num Lock");
+        if (HMENU posSub = CreatePopupMenu()) {
+            auto addPos = [&](UINT id, const wchar_t* label, OsdPosition pos) {
+                AppendMenuW(posSub, MF_STRING | (app.cfg.notificationPosition == pos ? MF_CHECKED : MF_UNCHECKED), id, label);
+            };
+            addPos(IDM_OSD_POS_BC, L"Bottom Center", OsdPosition::BottomCenter);
+            addPos(IDM_OSD_POS_BR, L"Bottom Right",  OsdPosition::BottomRight);
+            addPos(IDM_OSD_POS_TC, L"Top Center",    OsdPosition::TopCenter);
+            addPos(IDM_OSD_POS_TR, L"Top Right",     OsdPosition::TopRight);
+            AppendMenuW(osdSub, MF_POPUP, reinterpret_cast<UINT_PTR>(posSub), L"Position");
+        }
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(osdSub), L"Notifications");
+    }
+
+    if (HMENU powOptSub = CreatePopupMenu()) {
+        AppendMenuW(powOptSub, MF_STRING | (app.cfg.syncWindowsPowerMode ? MF_CHECKED : MF_UNCHECKED),
+                    IDM_SYNC_WIN_POWER, L"Sync Windows Power Mode");
+        AppendMenuW(powOptSub, MF_STRING | (app.cfg.allowAllPowerModesOnBattery ? MF_CHECKED : MF_UNCHECKED),
+                    IDM_ALLOW_BATT_PERF, L"Allow Performance on Battery");
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(powOptSub), L"Power Options");
+    }
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IDM_PROBE_DIALOG, L"Hardware Probe && Benchmark...");
+    AppendMenuW(menu, MF_STRING | (IsRunAtStartupEnabled() ? MF_CHECKED : MF_UNCHECKED),
+                IDM_RUN_STARTUP, L"Run at Windows Startup");
+    AppendMenuW(menu, MF_STRING, IDM_OPEN_INI, L"Open Config (TrayLLT.ini)");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IDM_EXIT, L"Exit");
+
+    SetForegroundWindow(app.hwnd);
+    if (app.flyout.IsVisible()) {
+        app.flyout.Hide();
+    }
+
+    app.inContextMenu = true;
+    HHOOK mouseHook = SetWindowsHookExW(WH_MOUSE_LL, ContextMenuMouseProc, app.hInst, 0);
+    TrackPopupMenuEx(menu, TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON, pt.x, pt.y, app.hwnd, nullptr);
+    if (mouseHook) {
+        UnhookWindowsHookEx(mouseHook);
+    }
+    app.inContextMenu = false;
+    PostMessageW(app.hwnd, WM_NULL, 0, 0);
+
+    DestroyMenu(menu);
+}
+
+void HandleOpenSettingsMenu(void* user, POINT screenPt) {
+    auto& app = *static_cast<AppState*>(user);
+    ShowContextMenu(app, screenPt);
+}
+
+void HandleMenuCommand(AppState& app, UINT cmdId) {
+    switch (cmdId) {
+        case IDM_OPEN_PANEL: {
+            POINT pt{};
+            GetCursorPos(&pt);
+            RefreshSnapshotAndFlyout(app);
+            app.flyout.ShowAtTray(pt, true);
+            break;
+        }
+        case IDM_ENABLE_SMART:
+            app.cfg.smartFnEnabled = !app.cfg.smartFnEnabled;
+            SaveConfig(app.cfg);
+            app.engine.ApplyConfig(app.cfg);
+            RefreshSnapshotAndFlyout(app);
+            UpdateTrayIcon(app, true);
+            break;
+
+        case IDM_TRIG_CTRL:
+            app.cfg.triggerCtrl = !app.cfg.triggerCtrl;
+            SaveConfig(app.cfg);
+            app.engine.ApplyConfig(app.cfg);
+            break;
+
+        case IDM_TRIG_ALT:
+            app.cfg.triggerAlt = !app.cfg.triggerAlt;
+            SaveConfig(app.cfg);
+            app.engine.ApplyConfig(app.cfg);
+            break;
+
+        case IDM_TRIG_SHIFT:
+            app.cfg.triggerShift = !app.cfg.triggerShift;
+            SaveConfig(app.cfg);
+            app.engine.ApplyConfig(app.cfg);
+            break;
+
+        case IDM_THRESH_0:
+        case IDM_THRESH_30:
+        case IDM_THRESH_80:
+        case IDM_THRESH_180:
+            app.cfg.holdThresholdMs = (cmdId == IDM_THRESH_0) ? 0
+                : (cmdId == IDM_THRESH_30) ? 30
+                : (cmdId == IDM_THRESH_80) ? 80 : 180;
+            SaveConfig(app.cfg);
+            app.engine.ApplyConfig(app.cfg);
+            break;
+
+        case IDM_OSD_ENABLE:
+            app.cfg.showNotifications = !app.cfg.showNotifications;
+            SaveConfig(app.cfg);
+            break;
+
+        case IDM_OSD_LOCK_KEYS:
+            app.cfg.capsNumLockNotifications = !app.cfg.capsNumLockNotifications;
+            SaveConfig(app.cfg);
+            break;
+
+        case IDM_OSD_POS_BR:
+        case IDM_OSD_POS_BC:
+        case IDM_OSD_POS_TR:
+        case IDM_OSD_POS_TC:
+            app.cfg.notificationPosition = (cmdId == IDM_OSD_POS_BR) ? OsdPosition::BottomRight
+                : (cmdId == IDM_OSD_POS_TR) ? OsdPosition::TopRight
+                : (cmdId == IDM_OSD_POS_TC) ? OsdPosition::TopCenter : OsdPosition::BottomCenter;
+            SaveConfig(app.cfg);
+            ShowAppOsd(app, OsdIcon::Info, L"Notification position updated");
+            break;
+
+        case IDM_SYNC_WIN_POWER:
+            app.cfg.syncWindowsPowerMode = !app.cfg.syncWindowsPowerMode;
+            SaveConfig(app.cfg);
+            break;
+
+        case IDM_ALLOW_BATT_PERF:
+            app.cfg.allowAllPowerModesOnBattery = !app.cfg.allowAllPowerModesOnBattery;
+            SaveConfig(app.cfg);
+            break;
+
+        case IDM_PROBE_DIALOG: {
+            RefreshSnapshotAndFlyout(app);
+            wchar_t report[2048] = {};
+            FormatProbeSummary(app, report, 2048, true);
+            MessageBoxW(app.hwnd, report, L"TrayLLT Hardware Probe", MB_OK | MB_ICONINFORMATION);
+            UpdateTrayIcon(app, true);
+            break;
+        }
+
+        case IDM_RUN_STARTUP:
+            if (!SetRunAtStartup(!IsRunAtStartupEnabled())) {
+                MessageBoxW(app.hwnd, L"Failed to update Windows Task Scheduler startup entry.",
+                            L"TrayLLT", MB_OK | MB_ICONWARNING);
+            }
+            break;
+
+        case IDM_OPEN_INI: {
+            wchar_t iniPath[MAX_PATH] = {};
+            GetIniPath(iniPath, MAX_PATH);
+            SaveConfig(app.cfg);
+            ShellExecuteW(app.hwnd, L"open", iniPath, nullptr, nullptr, SW_SHOWNORMAL);
+            break;
+        }
+
+        case IDM_EXIT:
+            DestroyWindow(app.hwnd);
+            break;
+    }
+}
+
+void ToggleMicrophoneFromHotkey(AppState& app) {
+    ULONGLONG now = GetTickCount64();
+    if (now - app.lastMicHotkeyTick < 250) return;
+    app.lastMicHotkeyTick = now;
+
+    bool curOn = true;
+    if (app.features.GetMicrophoneOn(curOn)) {
+        bool target = !curOn;
+        if (app.features.SetMicrophoneOn(target)) {
+            app.snap.micOn = target;
+            app.flyout.UpdateState(app.snap, app.cfg, app.engine.IsOverridden(), app.engine.IsDriverConnected());
+            ShowAppOsd(app, target ? OsdIcon::MicOn : OsdIcon::MicOff,
+                       target ? L"Microphone On" : L"Microphone Muted");
+        }
+    }
+}
+
+void HandleDriverKeyEvent(AppState& app, uint32_t keyMask) {
+    bool fnKeysRunning = app.features.IsLenovoFnKeysRunning();
+
+    if ((keyMask & DRIVER_KEY_FN_F4) && !fnKeysRunning && app.features.Capabilities().microphone) {
+        ToggleMicrophoneFromHotkey(app);
+    }
+
+    if ((keyMask & DRIVER_KEY_FN_F10) && !app.features.ConsumeExpectedTouchpadEcho()) {
+        if (app.features.Capabilities().touchpad == TouchpadBackend::Precision) {
+            // Precision Touchpad registry updates right after Windows handles the hotkey.
+            SetTimer(app.hwnd, kTimerTpRead, 60, nullptr);
+        } else if (app.features.Capabilities().touchpad == TouchpadBackend::Wmi) {
+            bool locked = false;
+            if (app.features.GetTouchpadLocked(locked)) {
+                app.snap.touchpadLocked = locked;
+                app.flyout.UpdateState(app.snap, app.cfg, app.engine.IsOverridden(), app.engine.IsDriverConnected());
+                ShowAppOsd(app, locked ? OsdIcon::TouchpadOff : OsdIcon::TouchpadOn,
+                           locked ? L"Touchpad Locked" : L"Touchpad Unlocked");
+            }
+        }
+    }
+}
+
+void HandleUtilityEvent(AppState& app, int32_t val) {
+    if (val == UTILITY_FN_LOCK_ON || val == UTILITY_FN_LOCK_OFF) {
+        bool isOn = (val == UTILITY_FN_LOCK_ON);
+        app.engine.NotifyExternalFnLockChange(isOn);
+        app.snap.fnLockOn = isOn;
+        app.flyout.UpdateState(app.snap, app.cfg, app.engine.IsOverridden(), app.engine.IsDriverConnected());
+        UpdateTrayIcon(app, true);
+        if (!app.engine.ShouldSuppressFnLockOsd()) {
+            ShowAppOsd(app, isOn ? OsdIcon::FnLockOn : OsdIcon::FnLockOff,
+                       isOn ? L"Fn Lock On" : L"Fn Lock Off");
+        }
+        return;
+    }
+
+    if (val == UTILITY_CAMERA_ON || val == UTILITY_CAMERA_OFF) {
+        bool isOn = (val == UTILITY_CAMERA_ON);
+        ShowAppOsd(app, OsdIcon::Info, isOn ? L"Camera On" : L"Camera Off");
+        return;
+    }
+
+    if (app.features.IsLenovoFnKeysRunning()) return;
+
+    if (val == UTILITY_FN_F4 && app.features.Capabilities().microphone) {
+        ToggleMicrophoneFromHotkey(app);
+    } else if (val == UTILITY_FN_F8_TB && app.features.Capabilities().touchpad == TouchpadBackend::Precision) {
+        bool locked = false;
+        if (app.features.GetTouchpadLocked(locked)) {
+            bool target = !locked;
+            app.features.SetTouchpadLocked(target);
+            SetTimer(app.hwnd, kTimerTpRead, 60, nullptr);
+        }
+    }
+}
+
+void HandleThermalEvent(AppState& app, int32_t rawMode) {
+    PowerModeState mode = PowerModeState::Balance;
+    switch (rawMode - 1) {
+        case 0:   mode = PowerModeState::Quiet; break;
+        case 1:   mode = PowerModeState::Balance; break;
+        case 2:   mode = PowerModeState::Performance; break;
+        case 223: mode = PowerModeState::Extreme; break;
+        case 254: mode = PowerModeState::Custom; break;
+        default:  return;
+    }
+
+    app.snap.powerMode = mode;
+    app.features.SyncWindowsPowerMode(mode, app.cfg.syncWindowsPowerMode);
+    app.flyout.UpdateState(app.snap, app.cfg, app.engine.IsOverridden(), app.engine.IsDriverConnected());
+    UpdateTrayIcon(app, true);
+
+    if (!app.features.ConsumeSuppressedThermalEvent()) {
+        ShowAppOsd(app, IconForPowerMode(mode), FeatureManager::PowerModeLabel(mode));
+    }
+}
+
+void HandleLockKeyCheck(AppState& app, WPARAM vkCode) {
+    if (vkCode == VK_CAPITAL) {
+        bool isOn = (GetKeyState(VK_CAPITAL) & 0x1) != 0;
+        if (isOn != app.lastCapsLockOn) {
+            app.lastCapsLockOn = isOn;
+            if (app.cfg.capsNumLockNotifications) {
+                ShowAppOsd(app, isOn ? OsdIcon::CapsLockOn : OsdIcon::CapsLockOff,
+                           isOn ? L"Caps Lock On" : L"Caps Lock Off");
+            }
+        }
+    } else if (vkCode == VK_NUMLOCK) {
+        bool isOn = (GetKeyState(VK_NUMLOCK) & 0x1) != 0;
+        if (isOn != app.lastNumLockOn) {
+            app.lastNumLockOn = isOn;
+            if (app.cfg.capsNumLockNotifications) {
+                ShowAppOsd(app, isOn ? OsdIcon::NumLockOn : OsdIcon::NumLockOff,
+                           isOn ? L"Num Lock On" : L"Num Lock Off");
+            }
+        }
+    }
+}
+
+void HandleWinKeyEvent(AppState& app, int32_t lockedVal) {
+    bool locked = (lockedVal != 0);
+    app.snap.winKeyLocked = locked;
+    app.flyout.UpdateState(app.snap, app.cfg, app.engine.IsOverridden(), app.engine.IsDriverConnected());
+
+    if (app.suppressWinKeyOsd > 0) {
+        app.suppressWinKeyOsd--;
+        return;
+    }
+    ShowAppOsd(app, locked ? OsdIcon::WinKeyOn : OsdIcon::WinKeyOff,
+               locked ? L"Windows Key Locked" : L"Windows Key Unlocked");
+}
+
+LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode == HC_ACTION && g_app) {
+        const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+        bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+        bool isUp   = (wParam == WM_KEYUP   || wParam == WM_SYSKEYUP);
+        if (isDown || isUp) {
+            g_app->engine.OnKeyEvent(kb->vkCode, isDown);
+            if (isUp && (kb->vkCode == VK_CAPITAL || kb->vkCode == VK_NUMLOCK) && g_app->hwnd) {
+                PostMessageW(g_app->hwnd, WM_APP_CHECK_LOCK_KEY, static_cast<WPARAM>(kb->vkCode), 0);
+            }
+        }
+    }
+    return CallNextHookEx(nullptr, nCode, wParam, lParam);
+}
+
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (!g_app) {
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    if (msg == g_app->wmTaskbarCreated && g_app->wmTaskbarCreated != 0) {
+        g_app->trayAdded = false;
+        UpdateTrayIcon(*g_app, false);
+        return 0;
+    }
+
+    switch (msg) {
+        case WM_TRAYICON:
+            if (lParam == WM_LBUTTONUP) {
+                if (g_app->flyout.IsVisible()) {
+                    g_app->flyout.Hide();
+                } else {
+                    POINT pt{};
+                    GetCursorPos(&pt);
+                    RefreshSnapshotAndFlyout(*g_app);
+                    g_app->flyout.ShowAtTray(pt);
+                }
+            } else if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                ShowContextMenu(*g_app, pt);
+            }
+            return 0;
+
+        case WM_COMMAND:
+            HandleMenuCommand(*g_app, LOWORD(wParam));
+            return 0;
+
+        case WM_APP_FNLOCK_CHANGED:
+            g_app->snap.fnLockOn = g_app->engine.IsCachedFnLockOn();
+            g_app->flyout.UpdateState(g_app->snap, g_app->cfg, g_app->engine.IsOverridden(), g_app->engine.IsDriverConnected());
+            UpdateTrayIcon(*g_app, true);
+            return 0;
+
+        case WM_APP_DRIVER_KEY:
+            HandleDriverKeyEvent(*g_app, static_cast<uint32_t>(wParam));
+            return 0;
+
+        case WM_APP_UTILITY_EVENT:
+            HandleUtilityEvent(*g_app, static_cast<int32_t>(wParam));
+            return 0;
+
+        case WM_APP_THERMAL_EVENT:
+            HandleThermalEvent(*g_app, static_cast<int32_t>(wParam));
+            return 0;
+
+        case WM_APP_WINKEY_EVENT:
+            HandleWinKeyEvent(*g_app, static_cast<int32_t>(wParam));
+            return 0;
+
+        case WM_APP_CHECK_LOCK_KEY:
+            HandleLockKeyCheck(*g_app, wParam);
+            return 0;
+
+        case WM_APP_CLOSE_MENU:
+            EndMenu();
+            return 0;
+
+        case WM_SETTINGCHANGE:
+            if (lParam && _wcsicmp(reinterpret_cast<const wchar_t*>(lParam), L"ImmersiveColorSet") == 0) {
+                RebuildTrayIcon(*g_app);
+                UpdateTrayIcon(*g_app, true);
+            }
+            return 0;
+
+        case WM_TIMER:
+            if (wParam == kTimerTpRead) {
+                KillTimer(hwnd, kTimerTpRead);
+                bool locked = false;
+                if (g_app->features.GetTouchpadLocked(locked)) {
+                    g_app->snap.touchpadLocked = locked;
+                    g_app->flyout.UpdateState(g_app->snap, g_app->cfg, g_app->engine.IsOverridden(), g_app->engine.IsDriverConnected());
+                    ShowAppOsd(*g_app, locked ? OsdIcon::TouchpadOff : OsdIcon::TouchpadOn,
+                               locked ? L"Touchpad Locked" : L"Touchpad Unlocked");
+                }
+            }
+            return 0;
+
+        case WM_POWERBROADCAST:
+            if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
+                g_app->engine.OnPowerResume();
+                g_app->listeners.OnPowerResume();
+                RefreshSnapshotAndFlyout(*g_app);
+                UpdateTrayIcon(*g_app, true);
+            }
+            return TRUE;
+
+        case WM_QUERYENDSESSION:
+            return TRUE;
+
+        case WM_ENDSESSION:
+            if (wParam) {
+                g_app->listeners.Stop();
+                g_app->engine.Stop();
+                RemoveTrayIcon(*g_app);
+            }
+            return 0;
+
+        case WM_DESTROY:
+            if (g_app->kbHook) {
+                UnhookWindowsHookEx(g_app->kbHook);
+                g_app->kbHook = nullptr;
+            }
+            g_app->listeners.Stop();
+            g_app->engine.Stop();
+            g_app->flyout.Shutdown();
+            g_app->osd.Shutdown();
+            RemoveTrayIcon(*g_app);
+            PostQuitMessage(0);
+            return 0;
+    }
+
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+} // namespace
+
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
+    const wchar_t* cmdLine = GetCommandLineW();
+    if (cmdLine && (wcsstr(cmdLine, L"--probe") || wcsstr(cmdLine, L"--test-driver"))) {
+        return RunProbeCli();
+    }
+
+    HANDLE mutex = CreateMutexW(nullptr, TRUE, kMutexName);
+    if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (mutex) CloseHandle(mutex);
+        return 0;
+    }
+
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    CoInitializeSecurity(nullptr, -1, nullptr, nullptr,
+                         RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE,
+                         nullptr, EOAC_NONE, nullptr);
+
+    AppState app;
+    app.hInst = hInstance;
+    g_app = &app;
+
+    app.cfg = LoadConfig();
+    app.machine = DetectMachineSummary();
+    bool inverted = (app.cfg.invertHardwareState == 1) ||
+                    (app.cfg.invertHardwareState == -1 && app.machine.autoInverted);
+    app.driver.SetInverted(inverted);
+
+    app.features.DetectCapabilities();
+    app.snap = app.features.ReadSnapshot(false, false);
+
+    app.trayIcon = CreateBorderlessTrayIcon(GetSystemMetrics(SM_CXSMICON));
+    app.wmTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    app.lastCapsLockOn = (GetKeyState(VK_CAPITAL) & 0x1) != 0;
+    app.lastNumLockOn = (GetKeyState(VK_NUMLOCK) & 0x1) != 0;
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInstance;
+    wc.hIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(1));
+    wc.hIconSm = app.trayIcon;
+    wc.lpszClassName = kWindowClass;
+    RegisterClassExW(&wc);
+
+    // Visible 1x1 layered transparent toolwindow so SetForegroundWindow & WM_POWERBROADCAST work reliably.
+    EnableDarkMenus();
+    app.hwnd = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+        kWindowClass, L"TrayLLT", WS_POPUP | WS_VISIBLE,
+        0, 0, 1, 1, nullptr, nullptr, hInstance, nullptr);
+    if (app.hwnd) {
+        SetLayeredWindowAttributes(app.hwnd, 0, 0, LWA_ALPHA);
+    }
+
+    if (!app.hwnd) {
+        if (app.trayIcon) DestroyIcon(app.trayIcon);
+        CoUninitialize();
+        CloseHandle(mutex);
+        return 1;
+    }
+
+    app.osd.Init(hInstance);
+
+    FlyoutCallbacks cb{};
+    cb.user = &app;
+    cb.onToggle = HandleFlyoutToggle;
+    cb.onSelectOption = HandleFlyoutSelectOption;
+    cb.onOpenSettingsMenu = HandleOpenSettingsMenu;
+    app.flyout.Init(hInstance, cb);
+    app.flyout.SetHardwareContext(app.machine, app.features.Capabilities());
+    app.flyout.UpdateState(app.snap, app.cfg, false, app.driver.IsConnected());
+
+    app.engine.Start(app.hwnd, app.cfg);
+    app.kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, hInstance, 0);
+    app.listeners.Start(app.hwnd);
+    UpdateTrayIcon(app, false);
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    if (app.kbHook) {
+        UnhookWindowsHookEx(app.kbHook);
+        app.kbHook = nullptr;
+    }
+    app.listeners.Stop();
+    app.engine.Stop();
+    app.flyout.Shutdown();
+    app.osd.Shutdown();
+    RemoveTrayIcon(app);
+    app.wmi.Disconnect();
+
+    if (app.trayIcon) DestroyIcon(app.trayIcon);
+    g_app = nullptr;
+
+    CoUninitialize();
+    ReleaseMutex(mutex);
+    CloseHandle(mutex);
+    return static_cast<int>(msg.wParam);
+}

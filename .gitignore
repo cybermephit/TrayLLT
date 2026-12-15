@@ -1,0 +1,15 @@
+# Compiled binaries & debug files
+*.exe
+*.dll
+*.obj
+*.o
+*.res
+*.pdb
+*.ilk
+
+# Local runtime config
+TrayLLT.ini
+
+# Zig build cache / output
+.zig-cache/
+zig-out/
