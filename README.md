@@ -28,19 +28,22 @@
 > Verified on **Lenovo LOQ 15IRX9 (`83DV`, Windows 11)**. Other Lenovo models follow LLT's WMI/IOCTL compatibility mapping (untested; Fn Lock mapping can be overridden via `InvertHardwareState` in `TrayLLT.ini`). Provided as-is under GPL-3.0.
 
 > [!IMPORTANT]
-> **Not a full replacement for Lenovo Legion Toolkit yet.** Initial laptop setup (disabling Lenovo Vantage, Lenovo Fn and Function Keys, or Hotkeys services), custom TDP/fan curves (God Mode), keyboard RGB lighting, display controls, GPU overclocking, and automation actions still require full [Lenovo Legion Toolkit](https://github.com/LenovoLegionToolkit-Team/LenovoLegionToolkit). A future update may replace LLT entirely.
+> **Lighter replacement for Lenovo Legion Toolkit focused on core daily controls.** TrayLLT keeps only core hardware toggles, power/GPU modes, Smart Fn Lock, OSD notifications, and initial laptop setup instead of replicating every feature from [Lenovo Legion Toolkit](https://github.com/LenovoLegionToolkit-Team/LenovoLegionToolkit).
+> Initial laptop setup (system/driver verification and reversibly disabling conflicting `Lenovo Vantage`, `Lenovo Fn & Function Keys`, `Legion Zone`, and `Legion Space` services, scheduled tasks, and startup entries) is now built into TrayLLT via the Setup Assistant, so full LLT is no longer required for setup. However, TrayLLT does not cover all LLT features yet: keyboard RGB lighting, custom TDP/fan curves (God Mode), display controls, GPU overclocking, and automation actions are not available. A future update may expand coverage further.
 > If only Smart Fn Lock is needed (without tray controls or elevation), see the standalone [SmartFnLock](https://github.com/mitsukinano/SmartFnLock) repository.
 
 ---
 
 ## Architecture
 
-A single native Windows process exposes a tray quick panel, an app settings context menu, floating OSD notifications, and a low-latency `SmartFnLock` worker thread talking directly to `\\.\EnergyDrv`, `root\WMI`, Core Audio, and UEFI firmware variables.
+A single native Windows process exposes a tray quick panel, an app settings context menu, floating OSD notifications, a guided setup assistant, an `About` dialog, and a low-latency `SmartFnLock` worker thread talking directly to `\\.\EnergyDrv`, `root\WMI`, Core Audio, UEFI firmware variables, and Windows SCM / Task Scheduler APIs.
 
 ```mermaid
 flowchart LR
     Tray["System Tray Icon"] -->|Left Click| Flyout["Tray Flyout (Direct2D)"]
     Tray -->|Right Click| Menu["App Settings Menu"]
+    Menu --> Setup["Setup Assistant + About"]
+    Setup --> Disabler["SCM / Task Scheduler / Registry Disabler"]
     Flyout --> Features["Feature Manager"]
     Listeners["DriverKey + WMI Listeners"] --> Features
     Listeners --> OSD["Floating OSD Popup"]
@@ -74,10 +77,13 @@ flowchart LR
   - Temporarily turns Fn Lock `OFF` while `Ctrl`, `Alt`, or `Shift` is held, then restores `ON` on release
   - Zero-allocation `WH_KEYBOARD_LL` callback, `THREAD_PRIORITY_ABOVE_NORMAL` worker thread, cached state, `0 ms` default hold threshold
 - **Floating OSD Notifications:**
-  - Borderless, non-activating monochrome OSD popup (with mode accent and thermal level dots for Power Mode) triggered by flyout changes, hardware Fn hotkeys (`Fn+Q`, `Fn+Esc`, `Fn+F4`, `Fn+F10`, Win Key Lock), `Caps Lock`, and `Num Lock`
+  - Borderless, non-activating monochrome OSD popup (with mode accent and thermal level dots for Power Mode) triggered by flyout changes, hardware Fn hotkeys (`Fn+Q`, `Fn+Esc`, `Fn+F4`, `Fn+F10`, camera toggle, Win Key Lock), `Caps Lock`, and `Num Lock`
+- **Setup Assistant & Conflicting Software Disabler:**
+  - Guided 5-step onboarding (`TrayLLT.exe --setup`, auto-open on first run/active conflicts, or tray menu -> `Setup Assistant...`) to inspect `EnergyDrv`/WMI status and reversibly disable conflicting `Lenovo Vantage`, `Lenovo Fn & Function Keys`, `Legion Zone`, and `Legion Space` services, scheduled tasks, and startup entries
 - **System Integration:**
   - Elevated manifest (`requireAdministrator`) with Task Scheduler startup entry (`HIGHEST` privilege, no UAC prompt at logon)
   - Portable `TrayLLT.ini` configuration next to the executable
+  - `About TrayLLT` dialog from the tray menu showing version, developer GitHub profile (`@mitsukinano`), repository link, and license
   - Hardware capability probe and driver benchmark via `TrayLLT.exe --probe`
 
 ---
@@ -116,6 +122,7 @@ NotificationDurationMs=1500
 NotificationPosition=1
 AllowAllPowerModesOnBattery=0
 SyncWindowsPowerMode=1
+OnboardingCompleted=1
 ```
 
 - `InvertHardwareState`: `-1` = auto-detect from BIOS registry, `0` = force normal (`0xE` On / `0xF` Off), `1` = force inverted.

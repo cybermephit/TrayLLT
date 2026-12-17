@@ -28,6 +28,8 @@ LucideIcon ToLucideIcon(OsdIcon icon) {
         case OsdIcon::FnLockOff:        return LucideIcon::KeyboardOff;
         case OsdIcon::WinKeyOn:         return LucideIcon::Lock;
         case OsdIcon::WinKeyOff:        return LucideIcon::LockOpen;
+        case OsdIcon::CameraOn:         return LucideIcon::Camera;
+        case OsdIcon::CameraOff:        return LucideIcon::CameraOff;
         case OsdIcon::PowerQuiet:
         case OsdIcon::PowerBalance:
         case OsdIcon::PowerPerformance:
@@ -76,11 +78,28 @@ D2D1_COLOR_F MonochromeIconColor(OsdIcon icon) {
         case OsdIcon::TouchpadOff:
         case OsdIcon::FnLockOff:
         case OsdIcon::WinKeyOn:
+        case OsdIcon::CameraOff:
         case OsdIcon::CapsLockOff:
         case OsdIcon::NumLockOff:
             return D2D1::ColorF(0xA1A1AA);
         default:
             return D2D1::ColorF(0xF4F4F5);
+    }
+}
+
+bool IsActiveOnOsd(OsdIcon icon) {
+    switch (icon) {
+        case OsdIcon::MicOff:
+        case OsdIcon::TouchpadOff:
+        case OsdIcon::FnLockOff:
+        case OsdIcon::WinKeyOff:
+        case OsdIcon::CameraOff:
+        case OsdIcon::CapsLockOff:
+        case OsdIcon::NumLockOff:
+        case OsdIcon::Warning:
+            return false;
+        default:
+            return true;
     }
 }
 
@@ -274,9 +293,9 @@ void OsdPopup::RenderAndPosition(BYTE alpha) {
     const float iconSize = 18.0f;
     const float gap = 10.0f;
     const float meterW = isPower ? 34.0f : 0.0f;
-    const float minCardW = isPower ? 204.0f : 196.0f;
+    const float minCardW = 204.0f;
     const float cardW = (std::max)(minCardW, padLeft + iconSize + gap + textWidthDip + meterW + padRight);
-    const float cardH = 44.0f;
+    const float cardH = 42.0f;
     const float margin = 4.0f;
     const float totalDipW = cardW + margin * 2.0f;
     const float totalDipH = cardH + margin * 2.0f;
@@ -329,9 +348,9 @@ void OsdPopup::RenderAndPosition(BYTE alpha) {
         ID2D1SolidColorBrush* dimDotBrush = nullptr;
 
         dcTarget_->CreateSolidColorBrush(D2D1::ColorF(0x000000, 0.45f), &shadowBrush);
-        dcTarget_->CreateSolidColorBrush(D2D1::ColorF(0x0B0B0D, 0.95f), &bgBrush);
+        dcTarget_->CreateSolidColorBrush(D2D1::ColorF(0x0B0B0C, 0.95f), &bgBrush);
         dcTarget_->CreateSolidColorBrush(
-            isPower ? D2D1::ColorF(powerRgb, 0.35f) : D2D1::ColorF(0x27272A, 0.95f),
+            isPower ? D2D1::ColorF(powerRgb, 0.35f) : D2D1::ColorF(0x3F3F46, 0.95f),
             &borderBrush);
         dcTarget_->CreateSolidColorBrush(
             isPower ? D2D1::ColorF(powerRgb, 1.0f) : MonochromeIconColor(curIcon_),
@@ -341,6 +360,30 @@ void OsdPopup::RenderAndPosition(BYTE alpha) {
 
         if (shadowBrush) dcTarget_->FillRoundedRectangle(shadowRect, shadowBrush);
         if (bgBrush)     dcTarget_->FillRoundedRectangle(cardRect, bgBrush);
+
+        if (!isPower && IsActiveOnOsd(curIcon_)) {
+            D2D1_GRADIENT_STOP stops[3] = {
+                { 0.0f,  D2D1::ColorF(0xB8B8C0, 0.22f) },
+                { 0.65f, D2D1::ColorF(0xB8B8C0, 0.05f) },
+                { 1.0f,  D2D1::ColorF(0xB8B8C0, 0.0f) }
+            };
+            ID2D1GradientStopCollection* stopCol = nullptr;
+            if (SUCCEEDED(dcTarget_->CreateGradientStopCollection(stops, 3, &stopCol)) && stopCol) {
+                ID2D1RadialGradientBrush* bottomGlow = nullptr;
+                D2D1_POINT_2F center = D2D1::Point2F(margin + cardW * 0.5f, margin + cardH + 2.0f);
+                if (SUCCEEDED(dcTarget_->CreateRadialGradientBrush(
+                        D2D1::RadialGradientBrushProperties(center, D2D1::Point2F(0, 0), cardW * 0.46f, 16.0f),
+                        stopCol, &bottomGlow)) && bottomGlow) {
+                    ID2D1RoundedRectangleGeometry* clipGeom = nullptr;
+                    if (SUCCEEDED(d2dFactory_->CreateRoundedRectangleGeometry(cardRect, &clipGeom)) && clipGeom) {
+                        dcTarget_->FillGeometry(clipGeom, bottomGlow);
+                        clipGeom->Release();
+                    }
+                    bottomGlow->Release();
+                }
+                stopCol->Release();
+            }
+        }
 
         float iconX = margin + padLeft;
         float iconY = margin + (cardH - iconSize) * 0.5f;

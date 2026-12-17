@@ -126,9 +126,14 @@ void GetIniPath(wchar_t* outPath, DWORD cap) {
     }
 }
 
-AppConfig LoadConfig() {
+AppConfig LoadConfig(bool* outIsFirstRun, bool* outHasOnboardingKey) {
     wchar_t iniPath[MAX_PATH] = {};
     GetIniPath(iniPath, MAX_PATH);
+
+    const bool existed = (GetFileAttributesW(iniPath) != INVALID_FILE_ATTRIBUTES);
+    if (outIsFirstRun) {
+        *outIsFirstRun = !existed;
+    }
 
     AppConfig cfg;
     cfg.smartFnEnabled = GetPrivateProfileIntW(kSmartFnSection, L"Enabled", 1, iniPath) != 0;
@@ -151,8 +156,13 @@ AppConfig LoadConfig() {
     cfg.notificationPosition = static_cast<OsdPosition>(pos);
     cfg.allowAllPowerModesOnBattery = GetPrivateProfileIntW(kGeneralSection, L"AllowAllPowerModesOnBattery", 0, iniPath) != 0;
     cfg.syncWindowsPowerMode = GetPrivateProfileIntW(kGeneralSection, L"SyncWindowsPowerMode", 1, iniPath) != 0;
+    int onboardingRaw = static_cast<int>(GetPrivateProfileIntW(kGeneralSection, L"OnboardingCompleted", -1, iniPath));
+    if (outHasOnboardingKey) {
+        *outHasOnboardingKey = (onboardingRaw != -1);
+    }
+    cfg.onboardingCompleted = (onboardingRaw == 1);
 
-    if (GetFileAttributesW(iniPath) == INVALID_FILE_ATTRIBUTES) {
+    if (!existed) {
         SaveConfig(cfg);
     }
 
@@ -182,6 +192,7 @@ void SaveConfig(const AppConfig& cfg) {
     writeInt(kGeneralSection, L"NotificationPosition", static_cast<int>(cfg.notificationPosition));
     writeInt(kGeneralSection, L"AllowAllPowerModesOnBattery", cfg.allowAllPowerModesOnBattery ? 1 : 0);
     writeInt(kGeneralSection, L"SyncWindowsPowerMode", cfg.syncWindowsPowerMode ? 1 : 0);
+    writeInt(kGeneralSection, L"OnboardingCompleted", cfg.onboardingCompleted ? 1 : 0);
 }
 
 bool IsRunAtStartupEnabled() {

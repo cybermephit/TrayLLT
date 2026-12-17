@@ -18,6 +18,8 @@ enum class OsdIcon : int {
     FnLockOff,
     WinKeyOn,
     WinKeyOff,
+    CameraOn,
+    CameraOff,
     PowerQuiet,
     PowerBalance,
     PowerPerformance,

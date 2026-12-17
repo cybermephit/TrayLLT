@@ -32,6 +32,7 @@ struct AppConfig {
     OsdPosition notificationPosition = OsdPosition::BottomCenter;
     bool allowAllPowerModesOnBattery = false;
     bool syncWindowsPowerMode = true;
+    bool onboardingCompleted = false;
 
     uint8_t TriggerMask() const {
         uint8_t mask = 0;
@@ -46,7 +47,7 @@ void GetExePath(wchar_t* outPath, DWORD cap);
 void GetExeDirectory(wchar_t* outDir, DWORD cap);
 void GetIniPath(wchar_t* outPath, DWORD cap);
 
-AppConfig LoadConfig();
+AppConfig LoadConfig(bool* outIsFirstRun = nullptr, bool* outHasOnboardingKey = nullptr);
 void SaveConfig(const AppConfig& cfg);
 
 bool IsRunAtStartupEnabled();

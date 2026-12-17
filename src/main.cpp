@@ -1,10 +1,13 @@
+#include "about.h"
 #include "config.h"
 #include "energy_driver.h"
 #include "features.h"
 #include "flyout.h"
 #include "listeners.h"
+#include "onboarding.h"
 #include "osd.h"
 #include "smart_fn_lock.h"
+#include "software_disabler.h"
 #include "wmi_client.h"
 
 #include <windows.h>
@@ -22,6 +25,7 @@ constexpr wchar_t kMutexName[]       = L"Local\\TrayLLT_SingleInstance";
 constexpr UINT WM_TRAYICON           = WM_APP + 1;
 constexpr UINT WM_APP_CHECK_LOCK_KEY = WM_APP + 15;
 constexpr UINT WM_APP_CLOSE_MENU     = WM_APP + 16;
+constexpr UINT WM_APP_OPEN_SETUP     = WM_APP + 20;
 constexpr UINT kTrayIconId           = 1;
 constexpr UINT_PTR kTimerTpRead      = 101;
 
@@ -46,8 +50,10 @@ enum MenuId : UINT {
     IDM_SYNC_WIN_POWER   = 1041,
 
     IDM_PROBE_DIALOG     = 1050,
-    IDM_RUN_STARTUP      = 1051,
-    IDM_OPEN_INI         = 1052,
+    IDM_RUN_ONBOARDING   = 1051,
+    IDM_RUN_STARTUP      = 1052,
+    IDM_OPEN_INI         = 1053,
+    IDM_ABOUT_DIALOG     = 1054,
     IDM_EXIT             = 1099,
 };
 
@@ -62,6 +68,8 @@ struct AppState {
     HardwareListeners listeners{wmi};
     OsdPopup osd;
     FlyoutWindow flyout;
+    OnboardingWindow onboarding;
+    AboutWindow about;
     FeatureSnapshot snap{};
 
     HWND hwnd = nullptr;
@@ -638,10 +646,12 @@ void ShowContextMenu(AppState& app, POINT pt) {
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_PROBE_DIALOG, L"Hardware Probe && Benchmark...");
+    AppendMenuW(menu, MF_STRING, IDM_RUN_ONBOARDING, L"Setup Assistant...");
     AppendMenuW(menu, MF_STRING | (IsRunAtStartupEnabled() ? MF_CHECKED : MF_UNCHECKED),
                 IDM_RUN_STARTUP, L"Run at Windows Startup");
     AppendMenuW(menu, MF_STRING, IDM_OPEN_INI, L"Open Config (TrayLLT.ini)");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IDM_ABOUT_DIALOG, L"About TrayLLT");
     AppendMenuW(menu, MF_STRING, IDM_EXIT, L"Exit");
 
     SetForegroundWindow(app.hwnd);
@@ -752,6 +762,12 @@ void HandleMenuCommand(AppState& app, UINT cmdId) {
             break;
         }
 
+        case IDM_RUN_ONBOARDING: {
+            SoftwareDisablerReport swReport = ProbeLenovoSoftware();
+            app.onboarding.Show(app.machine, app.cfg, swReport, OnboardingStep::Start);
+            break;
+        }
+
         case IDM_RUN_STARTUP:
             if (!SetRunAtStartup(!IsRunAtStartupEnabled())) {
                 MessageBoxW(app.hwnd, L"Failed to update Windows Task Scheduler startup entry.",
@@ -766,6 +782,10 @@ void HandleMenuCommand(AppState& app, UINT cmdId) {
             ShellExecuteW(app.hwnd, L"open", iniPath, nullptr, nullptr, SW_SHOWNORMAL);
             break;
         }
+
+        case IDM_ABOUT_DIALOG:
+            app.about.Show(nullptr);
+            break;
 
         case IDM_EXIT:
             DestroyWindow(app.hwnd);
@@ -829,7 +849,8 @@ void HandleUtilityEvent(AppState& app, int32_t val) {
 
     if (val == UTILITY_CAMERA_ON || val == UTILITY_CAMERA_OFF) {
         bool isOn = (val == UTILITY_CAMERA_ON);
-        ShowAppOsd(app, OsdIcon::Info, isOn ? L"Camera On" : L"Camera Off");
+        ShowAppOsd(app, isOn ? OsdIcon::CameraOn : OsdIcon::CameraOff,
+                   isOn ? L"Camera On" : L"Camera Off");
         return;
     }
 
@@ -981,6 +1002,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             EndMenu();
             return 0;
 
+        case WM_APP_OPEN_SETUP: {
+            SoftwareDisablerReport swReport = ProbeLenovoSoftware();
+            g_app->onboarding.Show(g_app->machine, g_app->cfg, swReport, OnboardingStep::Start);
+            return 0;
+        }
+
         case WM_SETTINGCHANGE:
             if (lParam && _wcsicmp(reinterpret_cast<const wchar_t*>(lParam), L"ImmersiveColorSet") == 0) {
                 RebuildTrayIcon(*g_app);
@@ -1028,6 +1055,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             g_app->listeners.Stop();
             g_app->engine.Stop();
+            g_app->about.Shutdown();
+            g_app->onboarding.Shutdown();
             g_app->flyout.Shutdown();
             g_app->osd.Shutdown();
             RemoveTrayIcon(*g_app);
@@ -1045,9 +1074,15 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     if (cmdLine && (wcsstr(cmdLine, L"--probe") || wcsstr(cmdLine, L"--test-driver"))) {
         return RunProbeCli();
     }
+    const bool forceSetup = cmdLine && wcsstr(cmdLine, L"--setup") != nullptr;
 
     HANDLE mutex = CreateMutexW(nullptr, TRUE, kMutexName);
     if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (forceSetup) {
+            if (HWND existing = FindWindowW(kWindowClass, nullptr)) {
+                PostMessageW(existing, WM_APP_OPEN_SETUP, 0, 0);
+            }
+        }
         if (mutex) CloseHandle(mutex);
         return 0;
     }
@@ -1061,7 +1096,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     app.hInst = hInstance;
     g_app = &app;
 
-    app.cfg = LoadConfig();
+    bool isFirstRun = false;
+    bool hasOnboardingKey = false;
+    app.cfg = LoadConfig(&isFirstRun, &hasOnboardingKey);
+    SoftwareDisablerReport swReport = ProbeLenovoSoftware();
+    if (!isFirstRun && !hasOnboardingKey && !swReport.HasAnyActiveConflict()) {
+        app.cfg.onboardingCompleted = true;
+        SaveConfig(app.cfg);
+    }
     app.machine = DetectMachineSummary();
     bool inverted = (app.cfg.invertHardwareState == 1) ||
                     (app.cfg.invertHardwareState == -1 && app.machine.autoInverted);
@@ -1112,10 +1154,93 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     app.flyout.SetHardwareContext(app.machine, app.features.Capabilities());
     app.flyout.UpdateState(app.snap, app.cfg, false, app.driver.IsConnected());
 
+    app.about.Init(hInstance);
+
+    OnboardingCallbacks ob{};
+    ob.user = &app;
+    ob.isDriverConnected = [](void* user) -> bool {
+        auto& a = *static_cast<AppState*>(user);
+        return a.driver.IsConnected() || a.engine.IsDriverConnected();
+    };
+    ob.recheckDriver = [](void* user) -> bool {
+        auto& a = *static_cast<AppState*>(user);
+        const bool wasOpen = a.driver.IsConnected();
+        const bool ok = wasOpen || a.driver.Open();
+        a.features.DetectCapabilities();
+        a.engine.SyncStateNow();
+        if (!wasOpen && ok) {
+            a.listeners.Stop();
+            a.listeners.Start(a.hwnd);
+        }
+        RefreshSnapshotAndFlyout(a);
+        UpdateTrayIcon(a, true);
+        return ok;
+    };
+    ob.isWmiConnected = [](void* user) -> bool {
+        auto& a = *static_cast<AppState*>(user);
+        return a.wmi.IsConnected();
+    };
+    ob.isStartupEnabled = [](void*) -> bool {
+        return IsRunAtStartupEnabled();
+    };
+    ob.setStartupEnabled = [](void*, bool enable) -> bool {
+        return SetRunAtStartup(enable);
+    };
+    ob.onSmartFnToggled = [](void* user, bool enabled) {
+        auto& a = *static_cast<AppState*>(user);
+        a.cfg.smartFnEnabled = enabled;
+        SaveConfig(a.cfg);
+        a.engine.ApplyConfig(a.cfg);
+        RefreshSnapshotAndFlyout(a);
+        UpdateTrayIcon(a, true);
+    };
+    ob.onOsdToggled = [](void* user, bool enabled) {
+        auto& a = *static_cast<AppState*>(user);
+        a.cfg.showNotifications = enabled;
+        SaveConfig(a.cfg);
+    };
+    ob.onOsdPositionChanged = [](void* user, OsdPosition pos) {
+        auto& a = *static_cast<AppState*>(user);
+        a.cfg.notificationPosition = pos;
+        SaveConfig(a.cfg);
+    };
+    ob.onPreviewOsd = [](void* user) {
+        auto& a = *static_cast<AppState*>(user);
+        a.osd.Show(OsdIcon::FnLockOn, L"TrayLLT Preview",
+                   a.cfg.notificationDurationMs, a.cfg.notificationPosition);
+    };
+    ob.onSoftwareChanged = [](void* user) {
+        auto& a = *static_cast<AppState*>(user);
+        a.features.DetectCapabilities();
+        RefreshSnapshotAndFlyout(a);
+        UpdateTrayIcon(a, true);
+    };
+    ob.onCompleted = [](void* user, bool openQuickPanel) {
+        auto& a = *static_cast<AppState*>(user);
+        a.cfg.onboardingCompleted = true;
+        SaveConfig(a.cfg);
+        if (openQuickPanel) {
+            HMONITOR hMon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+            RECT wa = GetSafeMonitorWorkArea(hMon, 1.0f);
+            POINT anchor{ wa.right - 24, wa.bottom };
+            RefreshSnapshotAndFlyout(a);
+            a.flyout.ShowAtTray(anchor, true);
+        }
+    };
+    ob.onOpenAbout = [](void* user, HWND ownerHwnd) {
+        auto& a = *static_cast<AppState*>(user);
+        a.about.Show(ownerHwnd);
+    };
+    app.onboarding.Init(hInstance, ob);
+
     app.engine.Start(app.hwnd, app.cfg);
     app.kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, hInstance, 0);
     app.listeners.Start(app.hwnd);
     UpdateTrayIcon(app, false);
+
+    if (forceSetup || !app.cfg.onboardingCompleted) {
+        app.onboarding.Show(app.machine, app.cfg, swReport, OnboardingStep::Start);
+    }
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -1129,6 +1254,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     }
     app.listeners.Stop();
     app.engine.Stop();
+    app.about.Shutdown();
+    app.onboarding.Shutdown();
     app.flyout.Shutdown();
     app.osd.Shutdown();
     RemoveTrayIcon(app);

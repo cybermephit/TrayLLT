@@ -30,6 +30,14 @@ enum class LucideIcon : uint8_t {
     TriangleAlert,
     ArrowBigUpDash,
     Hash,
+    Check,
+    Circle,
+    CircleCheck,
+    RefreshCw,
+    ExternalLink,
+    ArrowLeft,
+    ArrowRight,
+    Bell,
     Count
 };
 
