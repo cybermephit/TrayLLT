@@ -279,14 +279,27 @@ HICON MakeModeIcon(int mode) {
         case PowerModeState::Custom:      glyph = {0xff087e8b, {15,16,16,16,16,16,15}}; break;
         default: break;
     }
-    DWORD pixels[32 * 32];
-    BYTE mask[128]{};
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = 32;
+    info.bmiHeader.biHeight = -32; // top-down
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HBITMAP image = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!image) return nullptr;
+    auto* pixels = static_cast<DWORD*>(bits);
     std::fill_n(pixels, 32 * 32, glyph.color);
     for (int y = 0; y < 28; ++y)
         for (int x = 0; x < 20; ++x)
             if (glyph.rows[y / 4] & (16 >> (x / 4)))
-                pixels[(29 - y) * 32 + 6 + x] = 0xffffffff;
-    return CreateIcon(nullptr, 32, 32, 1, 32, mask, reinterpret_cast<BYTE*>(pixels));
+                pixels[(y + 2) * 32 + 6 + x] = 0xffffffff;
+    BYTE mask[128]{};
+    ICONINFO icon{TRUE, 0, 0, CreateBitmap(32, 32, 1, 1, mask), image};
+    HICON result = icon.hbmMask ? CreateIconIndirect(&icon) : nullptr;
+    if (icon.hbmMask) DeleteObject(icon.hbmMask);
+    DeleteObject(image);
+    return result;
 }
 
 void RebuildTrayIcon(AppState& app) {
@@ -436,7 +449,7 @@ void FormatProbeSummary(AppState& app, wchar_t* outBuf, size_t cap, bool include
                tpBackend,
                c.fnLock ? (s.fnLockOn ? L"On" : L"Off") : L"Unsupported",
                c.winKeyLock ? (s.winKeyLocked ? L"Locked" : L"Unlocked") : L"Unsupported",
-               c.powerMode ? FeatureManager::PowerModeLabel(s.powerMode) : L"Unsupported",
+               !c.powerMode ? L"Unsupported" : s.powerModeKnown ? FeatureManager::PowerModeLabel(s.powerMode) : L"Unknown",
                c.powerModeCount,
                c.batteryMode ? FeatureManager::BatteryModeLabel(s.batteryMode) : L"Unsupported",
                c.nightCharge ? (s.nightChargeOn ? L"On" : L"Off") : L"Unsupported",
@@ -832,7 +845,8 @@ void HandleOpenSettingsMenu(void* user, POINT screenPt) {
 
 void HandleMenuCommand(AppState& app, UINT cmdId) {
     if (cmdId >= IDM_MODE_NOW && cmdId < IDM_MODE_AC + 10) {
-        UINT base = cmdId - cmdId % 10;
+        UINT base = cmdId >= IDM_MODE_AC ? IDM_MODE_AC :
+                    cmdId >= IDM_MODE_BATTERY ? IDM_MODE_BATTERY : IDM_MODE_NOW;
         int index = static_cast<int>(cmdId - base) - 1;
         const auto& caps = app.features.Capabilities();
         if (index >= caps.powerModeCount) return;
@@ -1045,7 +1059,10 @@ void HandleUtilityEvent(AppState& app, int32_t val) {
 
 void HandleThermalEvent(AppState& app, int32_t rawMode) {
     PowerModeState mode = PowerModeState::Balance;
-    if (app.features.Capabilities().useThinkBookIts) { ReadSlider(app); return; }
+    if (app.features.Capabilities().useThinkBookIts) {
+        ReadSlider(app);
+        return;
+    }
     switch (rawMode - 1) {
         case 0:   mode = PowerModeState::Quiet; break;
         case 1:   mode = PowerModeState::Balance; break;
