@@ -11,6 +11,9 @@
 inline constexpr wchar_t kItsSlider[] =
     L"SYSTEM\\CurrentControlSet\\Services\\LenovoProcessManagement\\Performance\\PowerSlider";
 
+inline constexpr wchar_t kLegacySlider[] =
+    L"SYSTEM\\CurrentControlSet\\Services\\LITSSVC\\LNBITS\\IC\\MMC";
+
 enum class PowerModeState : int {
     Quiet       = 0,
     Balance     = 1,
@@ -59,6 +62,7 @@ struct FeatureCapabilities {
 
     bool powerMode = false;
     bool useThinkBookIts = false;
+    bool legacyIts = false;
     PowerModeState powerModes[5] = {};
     int powerModeCount = 0;
     bool hasQuietToPerfBug = false;
@@ -120,6 +124,7 @@ public:
     bool GetWinKeyLocked(bool& outLocked);
     bool SetWinKeyLocked(bool locked);
 
+    void DescribePowerMode(wchar_t* text, size_t count) const;
     bool GetPowerMode(PowerModeState& outMode);
     FeatureSetStatus SetPowerMode(PowerModeState mode, const AppConfig& cfg);
     void SyncWindowsPowerMode(PowerModeState mode, bool enabled);

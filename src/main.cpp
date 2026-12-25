@@ -55,6 +55,7 @@ enum MenuId : UINT {
     IDM_OPEN_INI         = 1053,
     IDM_ABOUT_DIALOG     = 1054,
     IDM_EXIT             = 1099,
+    IDM_MODE_INFO        = 1098,
     IDM_MODE_ICON        = 1100,
     IDM_MODE_NOW         = 1110,
     IDM_MODE_BATTERY     = 1120,
@@ -258,7 +259,7 @@ void StopSliderWatch(AppState& app) {
 void WatchSlider(AppState& app) {
     StopSliderWatch(app);
     if (!app.features.Capabilities().useThinkBookIts ||
-        RegOpenKeyExW(HKEY_LOCAL_MACHINE, kItsSlider, 0, KEY_NOTIFY, &app.slider) != ERROR_SUCCESS)
+        RegOpenKeyExW(HKEY_LOCAL_MACHINE, app.features.Capabilities().legacyIts ? kLegacySlider : kItsSlider, 0, KEY_NOTIFY, &app.slider) != ERROR_SUCCESS)
         return;
     app.changed = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!app.changed ||
@@ -808,6 +809,7 @@ void ShowContextMenu(AppState& app, POINT pt) {
                     IDM_SYNC_WIN_POWER, L"Sync Windows Power Mode");
         AppendMenuW(powOptSub, MF_STRING | (app.cfg.allowAllPowerModesOnBattery ? MF_CHECKED : MF_UNCHECKED),
                     IDM_ALLOW_BATT_PERF, L"Allow Performance on Battery");
+        AppendMenuW(powOptSub, MF_STRING, IDM_MODE_INFO, L"Power mode diagnostics...");
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(powOptSub), L"Power Options");
     }
 
@@ -862,6 +864,12 @@ void HandleMenuCommand(AppState& app, UINT cmdId) {
         return;
     }
     switch (cmdId) {
+        case IDM_MODE_INFO: {
+            wchar_t text[512]{};
+            app.features.DescribePowerMode(text, 512);
+            MessageBoxW(app.hwnd, text, L"TrayLLT - Power mode diagnostics", MB_OK | MB_ICONINFORMATION);
+            return;
+        }
         case IDM_MODE_ICON:
             app.cfg.showModeIcon = !app.cfg.showModeIcon;
             SaveConfig(app.cfg);
