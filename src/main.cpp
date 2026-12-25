@@ -87,6 +87,7 @@ struct AppState {
     bool lastCapsLockOn = false;
     bool lastNumLockOn = false;
     bool inContextMenu = false;
+    HMENU switchModeMenu = nullptr; // Borrowed only while TrackPopupMenuEx runs.
     int lastSource = -1;
     int requestedMode = -1;
     HKEY slider = nullptr;
@@ -355,7 +356,32 @@ void RefreshSnapshotAndFlyout(AppState& app) {
     app.flyout.UpdateState(app.snap, app.cfg, app.engine.IsOverridden(), app.engine.IsDriverConnected());
 }
 
+void RefreshModeChecks(AppState& app) {
+    HMENU menu = app.switchModeMenu;
+    if (!menu) return;
+    const auto& caps = app.features.Capabilities();
+    bool changed = false;
+    for (int i = 0; i < caps.powerModeCount; ++i) {
+        const UINT id = IDM_MODE_NOW + i + 1;
+        const UINT state = GetMenuState(menu, id, MF_BYCOMMAND);
+        if (state == static_cast<UINT>(-1)) continue;
+        const bool selected = app.snap.powerModeKnown && caps.powerModes[i] == app.snap.powerMode;
+        if (((state & MF_CHECKED) != 0) == selected) continue;
+        CheckMenuItem(menu, id, MF_BYCOMMAND | (selected ? MF_CHECKED : MF_UNCHECKED));
+        changed = true;
+    }
+    if (!changed) return;
+
+    // Refresh visible native popups without closing the menu or moving focus.
+    HWND popup = nullptr;
+    while ((popup = FindWindowExW(nullptr, popup, L"#32768", nullptr)) != nullptr) {
+        if (GetWindowThreadProcessId(popup, nullptr) == GetCurrentThreadId())
+            InvalidateRect(popup, nullptr, TRUE);
+    }
+}
+
 void UpdateTrayIcon(AppState& app, bool modifyOnly) {
+    RefreshModeChecks(app);
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
     nid.hWnd = app.hwnd;
@@ -732,7 +758,7 @@ void ApplySource(AppState& app, bool force = false) {
     }
 }
 
-void AppendModeMenus(AppState& app, HMENU menu) {
+void AppendModeMenus(AppState& app, HMENU menu, HMENU& currentMenu) {
     const auto& caps = app.features.Capabilities();
     if (!caps.powerMode) return;
     int source = PowerSource();
@@ -748,7 +774,11 @@ void AppendModeMenus(AppState& app, HMENU menu) {
             if (!Allowed(app, power, mode)) flags |= MF_GRAYED;
             AppendMenuW(sub, flags, base + i + 1, FeatureManager::PowerModeLabel(mode));
         }
-        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sub), title);
+        if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sub), title)) {
+            DestroyMenu(sub);
+            return;
+        }
+        if (base == IDM_MODE_NOW) currentMenu = sub;
     };
     add(IDM_MODE_NOW, L"Switch mode", app.snap.powerModeKnown ? static_cast<int>(app.snap.powerMode) : -1, source);
     add(IDM_MODE_BATTERY, L"Battery default", app.cfg.batteryDefault, 0);
@@ -770,7 +800,8 @@ void ShowContextMenu(AppState& app, POINT pt) {
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
-    AppendModeMenus(app, menu);
+    HMENU currentMenu = nullptr;
+    AppendModeMenus(app, menu, currentMenu);
     if (HMENU smartSub = CreatePopupMenu()) {
         AppendMenuW(smartSub, MF_STRING | (app.cfg.smartFnEnabled ? MF_CHECKED : MF_UNCHECKED),
                     IDM_ENABLE_SMART, L"Enable Smart Fn Lock");
@@ -839,7 +870,10 @@ void ShowContextMenu(AppState& app, POINT pt) {
 
     app.inContextMenu = true;
     HHOOK mouseHook = SetWindowsHookExW(WH_MOUSE_LL, ContextMenuMouseProc, app.hInst, 0);
+    app.switchModeMenu = currentMenu;
+    RefreshModeChecks(app);
     TrackPopupMenuEx(menu, TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON, pt.x, pt.y, app.hwnd, nullptr);
+    app.switchModeMenu = nullptr;
     if (mouseHook) {
         UnhookWindowsHookEx(mouseHook);
     }
