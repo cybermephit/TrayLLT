@@ -60,6 +60,7 @@ flowchart LR
 
 ## Features
 
+- **[Tray power modes](#tray-power-modes):** On supported Lenovo laptops, show the current power mode on the tray icon, switch modes from the right-click menu, and choose separate defaults for battery and plugged-in use.
 - **Quick Toggles (Left-Click Tray Flyout):**
   - **Microphone:** Mute/unmute active capture endpoints via Core Audio (syncs mic LED where supported)
   - **Touchpad Lock:** Precision Touchpad (`Ctrl+Win+F24`) or GameZone WMI (`SetTPStatus`)
