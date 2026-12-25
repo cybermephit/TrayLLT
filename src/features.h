@@ -8,6 +8,9 @@
 #include <atomic>
 #include <cstdint>
 
+inline constexpr wchar_t kItsSlider[] =
+    L"SYSTEM\\CurrentControlSet\\Services\\LenovoProcessManagement\\Performance\\PowerSlider";
+
 enum class PowerModeState : int {
     Quiet       = 0,
     Balance     = 1,
@@ -55,6 +58,7 @@ struct FeatureCapabilities {
     bool winKeyLock = false;
 
     bool powerMode = false;
+    bool useThinkBookIts = false;
     PowerModeState powerModes[5] = {};
     int powerModeCount = 0;
     bool hasQuietToPerfBug = false;
@@ -82,6 +86,7 @@ struct FeatureSnapshot {
     bool fnLockOn = false;
     bool winKeyLocked = false;
 
+    bool powerModeKnown = false;
     PowerModeState powerMode = PowerModeState::Balance;
     BatteryModeState batteryMode = BatteryModeState::Normal;
     bool nightChargeOn = false;

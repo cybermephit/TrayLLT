@@ -55,6 +55,10 @@ enum MenuId : UINT {
     IDM_OPEN_INI         = 1053,
     IDM_ABOUT_DIALOG     = 1054,
     IDM_EXIT             = 1099,
+    IDM_MODE_ICON        = 1100,
+    IDM_MODE_NOW         = 1110,
+    IDM_MODE_BATTERY     = 1120,
+    IDM_MODE_AC          = 1130,
 };
 
 struct AppState {
@@ -82,6 +86,13 @@ struct AppState {
     bool lastCapsLockOn = false;
     bool lastNumLockOn = false;
     bool inContextMenu = false;
+    int lastSource = -1;
+    int requestedMode = -1;
+    HKEY slider = nullptr;
+    HANDLE changed = nullptr;
+    HANDLE wait = nullptr;
+    HICON modeIcon = nullptr;
+    int renderedMode = -2;
 };
 
 AppState* g_app = nullptr;
@@ -228,6 +239,56 @@ LRESULT CALLBACK ContextMenuMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
     return CallNextHookEx(nullptr, nCode, wParam, lParam);
 }
 
+constexpr UINT WM_ITS_CHANGED = WM_APP + 31;
+constexpr UINT_PTR kConfirmMode = 112;
+
+void CALLBACK SliderChanged(void* context, BOOLEAN) {
+    PostMessageW(static_cast<HWND>(context), WM_ITS_CHANGED, 0, 0);
+}
+
+void StopSliderWatch(AppState& app) {
+    if (app.wait) UnregisterWaitEx(app.wait, INVALID_HANDLE_VALUE);
+    if (app.slider) RegCloseKey(app.slider);
+    if (app.changed) CloseHandle(app.changed);
+    app.wait = nullptr;
+    app.slider = nullptr;
+    app.changed = nullptr;
+}
+
+void WatchSlider(AppState& app) {
+    StopSliderWatch(app);
+    if (!app.features.Capabilities().useThinkBookIts ||
+        RegOpenKeyExW(HKEY_LOCAL_MACHINE, kItsSlider, 0, KEY_NOTIFY, &app.slider) != ERROR_SUCCESS)
+        return;
+    app.changed = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!app.changed ||
+        RegNotifyChangeKeyValue(app.slider, FALSE, REG_NOTIFY_CHANGE_LAST_SET, app.changed, TRUE) != ERROR_SUCCESS ||
+        !RegisterWaitForSingleObject(&app.wait, app.changed, SliderChanged, app.hwnd, INFINITE, WT_EXECUTEONLYONCE))
+        StopSliderWatch(app);
+}
+
+// Opaque 5x7 glyphs remain distinct at small notification-area sizes.
+HICON MakeModeIcon(int mode) {
+    struct Glyph { DWORD color; BYTE rows[7]; };
+    Glyph glyph{0xff666666, {14,17,1,6,4,0,4}};
+    switch (static_cast<PowerModeState>(mode)) {
+        case PowerModeState::Quiet:       glyph = {0xff16803c, {14,17,17,17,21,18,13}}; break;
+        case PowerModeState::Balance:     glyph = {0xff245dc1, {30,17,17,30,17,17,30}}; break;
+        case PowerModeState::Performance: glyph = {0xffc62828, {30,17,17,30,16,16,16}}; break;
+        case PowerModeState::Extreme:     glyph = {0xff7935ad, {31,16,16,30,16,16,31}}; break;
+        case PowerModeState::Custom:      glyph = {0xff087e8b, {15,16,16,16,16,16,15}}; break;
+        default: break;
+    }
+    DWORD pixels[32 * 32];
+    BYTE mask[128]{};
+    std::fill_n(pixels, 32 * 32, glyph.color);
+    for (int y = 0; y < 28; ++y)
+        for (int x = 0; x < 20; ++x)
+            if (glyph.rows[y / 4] & (16 >> (x / 4)))
+                pixels[(29 - y) * 32 + 6 + x] = 0xffffffff;
+    return CreateIcon(nullptr, 32, 32, 1, 32, mask, reinterpret_cast<BYTE*>(pixels));
+}
+
 void RebuildTrayIcon(AppState& app) {
     HICON newIcon = CreateBorderlessTrayIcon(GetSystemMetrics(SM_CXSMICON));
     if (newIcon) {
@@ -278,7 +339,17 @@ void UpdateTrayIcon(AppState& app, bool modifyOnly) {
     nid.uID = kTrayIconId;
     nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
     nid.uCallbackMessage = WM_TRAYICON;
-    nid.hIcon = app.trayIcon;
+    const int mode = app.snap.powerModeKnown ? static_cast<int>(app.snap.powerMode) : -1;
+    if (app.cfg.showModeIcon && app.features.Capabilities().powerMode) {
+        if (app.renderedMode != mode) {
+            if (app.modeIcon) DestroyIcon(app.modeIcon);
+            app.modeIcon = MakeModeIcon(mode);
+            app.renderedMode = mode;
+        }
+        nid.hIcon = app.modeIcon ? app.modeIcon : app.trayIcon;
+    } else {
+        nid.hIcon = app.trayIcon;
+    }
 
     const wchar_t* smartStr = !app.engine.IsDriverConnected()
         ? L"No Driver"
@@ -289,7 +360,7 @@ void UpdateTrayIcon(AppState& app, bool modifyOnly) {
 
     if (app.features.Capabilities().powerMode) {
         swprintf_s(nid.szTip, 128, L"TrayLLT | %ls | FnLock: %ls | SmartFn: %ls",
-                   FeatureManager::PowerModeLabel(app.snap.powerMode), fnStr, smartStr);
+                   app.snap.powerModeKnown ? FeatureManager::PowerModeLabel(app.snap.powerMode) : L"Unknown", fnStr, smartStr);
     } else {
         swprintf_s(nid.szTip, 128, L"TrayLLT | FnLock: %ls | SmartFn: %ls", fnStr, smartStr);
     }
@@ -513,6 +584,12 @@ void HandleFlyoutSelectOption(void* user, FlyoutRowId id, int optionValue) {
             auto target = static_cast<PowerModeState>(optionValue);
             FeatureSetStatus st = app.features.SetPowerMode(target, app.cfg);
             if (st == FeatureSetStatus::Ok) {
+                if (app.features.Capabilities().useThinkBookIts) {
+                    app.requestedMode = optionValue;
+                    SetTimer(app.hwnd, kConfirmMode, 5000, nullptr);
+                    break;
+                }
+                app.snap.powerModeKnown = true;
                 app.snap.powerMode = target;
                 ShowAppOsd(app, IconForPowerMode(target), FeatureManager::PowerModeLabel(target));
             } else if (st == FeatureSetStatus::AcRequired) {
@@ -581,6 +658,82 @@ void HandleFlyoutSelectOption(void* user, FlyoutRowId id, int optionValue) {
     UpdateTrayIcon(app, true);
 }
 
+int PowerSource() {
+    SYSTEM_POWER_STATUS status{};
+    return GetSystemPowerStatus(&status) && status.ACLineStatus <= 1 ? status.ACLineStatus : -1;
+}
+
+void ReadSlider(AppState& app) {
+    auto& snap = app.snap;
+    const auto previous = snap.powerMode;
+    snap.powerModeKnown = app.features.GetPowerMode(snap.powerMode);
+    if (snap.powerModeKnown) {
+        if (app.requestedMode == static_cast<int>(snap.powerMode)) {
+            app.requestedMode = -1;
+            KillTimer(app.hwnd, kConfirmMode);
+        }
+        if (previous != snap.powerMode) {
+            app.features.SyncWindowsPowerMode(snap.powerMode, app.cfg.syncWindowsPowerMode);
+            ShowAppOsd(app, IconForPowerMode(snap.powerMode), FeatureManager::PowerModeLabel(snap.powerMode));
+        }
+    }
+    app.flyout.UpdateState(snap, app.cfg, app.engine.IsOverridden(), app.engine.IsDriverConnected());
+    UpdateTrayIcon(app, true);
+}
+
+bool Allowed(const AppState& app, int source, PowerModeState mode) {
+    return source == 1 || app.cfg.allowAllPowerModesOnBattery ||
+           mode == PowerModeState::Quiet || mode == PowerModeState::Balance;
+}
+
+void ApplySource(AppState& app, bool force = false) {
+    int source = PowerSource();
+    if (source < 0 || (!force && app.lastSource == source)) return;
+    app.lastSource = source;
+    app.snap.acConnected = source == 1;
+    app.flyout.UpdateState(app.snap, app.cfg, app.engine.IsOverridden(), app.engine.IsDriverConnected());
+    int target = source ? app.cfg.acDefault : app.cfg.batteryDefault;
+    const auto& caps = app.features.Capabilities();
+    for (int i = 0; i < caps.powerModeCount; ++i) {
+        auto mode = caps.powerModes[i];
+        if (target != static_cast<int>(mode) || !Allowed(app, source, mode)) continue;
+        PowerModeState current{};
+        if (!app.features.GetPowerMode(current) || current != mode || app.requestedMode >= 0)
+            HandleFlyoutSelectOption(&app, FlyoutRowId::PowerMode, target);
+        else {
+            app.snap.powerMode = current;
+            app.snap.powerModeKnown = true;
+            UpdateTrayIcon(app, true);
+        }
+        break;
+    }
+}
+
+void AppendModeMenus(AppState& app, HMENU menu) {
+    const auto& caps = app.features.Capabilities();
+    if (!caps.powerMode) return;
+    int source = PowerSource();
+    AppendMenuW(menu, MF_GRAYED, 0, source == 1 ? L"Plugged in" : source == 0 ? L"On battery" : L"Power source unknown");
+    auto add = [&](UINT base, const wchar_t* title, int selected, int power) {
+        HMENU sub = CreatePopupMenu();
+        if (!sub) return;
+        if (base != IDM_MODE_NOW)
+            AppendMenuW(sub, selected == -1 ? MF_CHECKED : MF_STRING, base, L"Unchanged");
+        for (int i = 0; i < caps.powerModeCount; ++i) {
+            auto mode = caps.powerModes[i];
+            UINT flags = selected == static_cast<int>(mode) ? MF_CHECKED : MF_STRING;
+            if (!Allowed(app, power, mode)) flags |= MF_GRAYED;
+            AppendMenuW(sub, flags, base + i + 1, FeatureManager::PowerModeLabel(mode));
+        }
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sub), title);
+    };
+    add(IDM_MODE_NOW, L"Switch mode", app.snap.powerModeKnown ? static_cast<int>(app.snap.powerMode) : -1, source);
+    add(IDM_MODE_BATTERY, L"Battery default", app.cfg.batteryDefault, 0);
+    add(IDM_MODE_AC, L"Plugged-in default", app.cfg.acDefault, 1);
+    AppendMenuW(menu, app.cfg.showModeIcon ? MF_CHECKED : MF_STRING, IDM_MODE_ICON, L"Show mode on tray icon");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+}
+
 void ShowContextMenu(AppState& app, POINT pt) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
@@ -594,6 +747,7 @@ void ShowContextMenu(AppState& app, POINT pt) {
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
+    AppendModeMenus(app, menu);
     if (HMENU smartSub = CreatePopupMenu()) {
         AppendMenuW(smartSub, MF_STRING | (app.cfg.smartFnEnabled ? MF_CHECKED : MF_UNCHECKED),
                     IDM_ENABLE_SMART, L"Enable Smart Fn Lock");
@@ -677,7 +831,28 @@ void HandleOpenSettingsMenu(void* user, POINT screenPt) {
 }
 
 void HandleMenuCommand(AppState& app, UINT cmdId) {
+    if (cmdId >= IDM_MODE_NOW && cmdId < IDM_MODE_AC + 10) {
+        UINT base = cmdId - cmdId % 10;
+        int index = static_cast<int>(cmdId - base) - 1;
+        const auto& caps = app.features.Capabilities();
+        if (index >= caps.powerModeCount) return;
+        int mode = index < 0 ? -1 : static_cast<int>(caps.powerModes[index]);
+        if (base == IDM_MODE_NOW) {
+            if (mode >= 0) HandleFlyoutSelectOption(&app, FlyoutRowId::PowerMode, mode);
+        } else {
+            bool ac = base == IDM_MODE_AC;
+            (ac ? app.cfg.acDefault : app.cfg.batteryDefault) = mode;
+            SaveConfig(app.cfg);
+            if (PowerSource() == static_cast<int>(ac)) ApplySource(app, true);
+        }
+        return;
+    }
     switch (cmdId) {
+        case IDM_MODE_ICON:
+            app.cfg.showModeIcon = !app.cfg.showModeIcon;
+            SaveConfig(app.cfg);
+            UpdateTrayIcon(app, true);
+            return;
         case IDM_OPEN_PANEL: {
             POINT pt{};
             GetCursorPos(&pt);
@@ -870,6 +1045,7 @@ void HandleUtilityEvent(AppState& app, int32_t val) {
 
 void HandleThermalEvent(AppState& app, int32_t rawMode) {
     PowerModeState mode = PowerModeState::Balance;
+    if (app.features.Capabilities().useThinkBookIts) { ReadSlider(app); return; }
     switch (rawMode - 1) {
         case 0:   mode = PowerModeState::Quiet; break;
         case 1:   mode = PowerModeState::Balance; break;
@@ -879,6 +1055,7 @@ void HandleThermalEvent(AppState& app, int32_t rawMode) {
         default:  return;
     }
 
+    app.snap.powerModeKnown = true;
     app.snap.powerMode = mode;
     app.features.SyncWindowsPowerMode(mode, app.cfg.syncWindowsPowerMode);
     app.flyout.UpdateState(app.snap, app.cfg, app.engine.IsOverridden(), app.engine.IsDriverConnected());
@@ -1015,7 +1192,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             return 0;
 
+        case WM_ITS_CHANGED:
+            WatchSlider(*g_app);
+            ReadSlider(*g_app);
+            return 0;
+
         case WM_TIMER:
+            if (wParam == kConfirmMode) {
+                KillTimer(hwnd, kConfirmMode);
+                ReadSlider(*g_app);
+                if (g_app->requestedMode >= 0)
+                    ShowAppOsd(*g_app, OsdIcon::Warning, L"Mode change not confirmed");
+                g_app->requestedMode = -1;
+                return 0;
+            }
             if (wParam == kTimerTpRead) {
                 KillTimer(hwnd, kTimerTpRead);
                 bool locked = false;
@@ -1032,9 +1222,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
                 g_app->engine.OnPowerResume();
                 g_app->listeners.OnPowerResume();
+                WatchSlider(*g_app);
                 RefreshSnapshotAndFlyout(*g_app);
                 UpdateTrayIcon(*g_app, true);
             }
+            if (wParam == PBT_APMPOWERSTATUSCHANGE || wParam == PBT_APMRESUMEAUTOMATIC ||
+                wParam == PBT_APMRESUMESUSPEND)
+                ApplySource(*g_app);
             return TRUE;
 
         case WM_QUERYENDSESSION:
@@ -1167,6 +1361,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         const bool wasOpen = a.driver.IsConnected();
         const bool ok = wasOpen || a.driver.Open();
         a.features.DetectCapabilities();
+        WatchSlider(a);
         a.engine.SyncStateNow();
         if (!wasOpen && ok) {
             a.listeners.Stop();
@@ -1212,6 +1407,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     ob.onSoftwareChanged = [](void* user) {
         auto& a = *static_cast<AppState*>(user);
         a.features.DetectCapabilities();
+        WatchSlider(a);
         RefreshSnapshotAndFlyout(a);
         UpdateTrayIcon(a, true);
     };
@@ -1236,7 +1432,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     app.engine.Start(app.hwnd, app.cfg);
     app.kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, hInstance, 0);
     app.listeners.Start(app.hwnd);
+    WatchSlider(app);
     UpdateTrayIcon(app, false);
+    ApplySource(app);
 
     if (forceSetup || !app.cfg.onboardingCompleted) {
         app.onboarding.Show(app.machine, app.cfg, swReport, OnboardingStep::Start);
@@ -1252,6 +1450,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         UnhookWindowsHookEx(app.kbHook);
         app.kbHook = nullptr;
     }
+    StopSliderWatch(app);
     app.listeners.Stop();
     app.engine.Stop();
     app.about.Shutdown();
@@ -1259,6 +1458,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     app.flyout.Shutdown();
     app.osd.Shutdown();
     RemoveTrayIcon(app);
+    if (app.modeIcon) DestroyIcon(app.modeIcon);
     app.wmi.Disconnect();
 
     if (app.trayIcon) DestroyIcon(app.trayIcon);

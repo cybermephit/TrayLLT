@@ -1,5 +1,7 @@
 #include "features.h"
 
+#include <initializer_list>
+#include <winsvc.h>
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
 #include <powrprof.h>
@@ -93,6 +95,47 @@ bool IsBatteryPresentNow() {
     SYSTEM_POWER_STATUS sps{};
     if (!GetSystemPowerStatus(&sps)) return false;
     return (sps.BatteryFlag & 128u) == 0 && sps.BatteryFlag != 255u;
+}
+
+// ThinkBook ITS stores different values from GameZone. Never write these keys.
+bool ReadItsMode(PowerModeState& mode) {
+    auto read = [](const wchar_t* name, DWORD& value) {
+        DWORD size = sizeof(value);
+        return RegGetValueW(HKEY_LOCAL_MACHINE, kItsSlider, name, RRF_RT_REG_DWORD,
+                            nullptr, &value, &size) == ERROR_SUCCESS;
+    };
+    DWORD version = 0, capabilities = 0, setting = 0;
+    if (!read(L"Version", version) || version < 8192) return false;
+    read(L"ITS_FN_Capability", capabilities);
+    if (!read((capabilities & 16) ? L"ITS_CurrentSettingV" : L"ITS_CurrentSetting", setting))
+        return false;
+    switch (setting) {
+        case 0: mode = PowerModeState::Balance; return true;
+        case 1: mode = PowerModeState::Quiet; return true;
+        case 3: mode = PowerModeState::Performance; return true;
+        case 4: mode = PowerModeState::Extreme; return true;
+        default: return false;
+    }
+}
+
+bool RequestItsMode(PowerModeState mode) {
+    DWORD command;
+    switch (mode) {
+        case PowerModeState::Balance: command = 163; break;
+        case PowerModeState::Quiet: command = 164; break;
+        case PowerModeState::Performance: command = 165; break;
+        case PowerModeState::Extreme: command = 172; break;
+        default: return false;
+    }
+    SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!manager) return false;
+    SC_HANDLE service = OpenServiceW(manager, L"LenovoProcessManagement", SERVICE_USER_DEFINED_CONTROL);
+    CloseServiceHandle(manager);
+    if (!service) return false;
+    SERVICE_STATUS status{};
+    bool accepted = ControlService(service, command, &status) != FALSE;
+    CloseServiceHandle(service);
+    return accepted;
 }
 
 bool IsAcConnectedNow() {
@@ -335,6 +378,16 @@ void FeatureManager::DetectCapabilities() {
         caps_.hasCustomToOtherBug = ContainsInsensitive(biosVer, L"K1CN");
     }
 
+    PowerModeState probe{};
+    if (machine_.series == MachineSeries::ThinkBook &&
+        (!caps_.powerMode || !GetPowerMode(probe)) && ReadItsMode(probe)) {
+        caps_.powerMode = caps_.useThinkBookIts = true;
+        caps_.powerModeCount = 0;
+        for (auto mode : {PowerModeState::Quiet, PowerModeState::Balance,
+                          PowerModeState::Performance, PowerModeState::Extreme})
+            caps_.powerModes[caps_.powerModeCount++] = mode;
+    }
+
     // Battery Mode, Night Charge, Always On USB
     if (caps_.batteryPresent) {
         BatteryModeState bm{};
@@ -435,7 +488,7 @@ FeatureSnapshot FeatureManager::ReadSnapshot(bool cachedFnLockValid, bool cached
         GetWinKeyLocked(snap.winKeyLocked);
     }
     if (caps_.powerMode) {
-        GetPowerMode(snap.powerMode);
+        snap.powerModeKnown = GetPowerMode(snap.powerMode);
     }
     if (caps_.batteryMode) {
         GetBatteryMode(snap.batteryMode);
@@ -556,6 +609,7 @@ bool FeatureManager::SetWinKeyLocked(bool locked) {
 }
 
 bool FeatureManager::GetPowerMode(PowerModeState& outMode) {
+    if (caps_.useThinkBookIts) return ReadItsMode(outMode);
     int32_t raw = 0;
     if (!wmi_.CallInt(L"LENOVO_GAMEZONE_DATA", L"GetSmartFanMode", nullptr, 0, L"Data", raw)) {
         return false;
@@ -567,7 +621,7 @@ bool FeatureManager::GetPowerMode(PowerModeState& outMode) {
         case 2:   outMode = PowerModeState::Performance; break;
         case 223: outMode = PowerModeState::Extreme; break;
         case 254: outMode = PowerModeState::Custom; break;
-        default:  outMode = PowerModeState::Balance; break;
+        default:  return false;
     }
     return true;
 }
@@ -593,6 +647,9 @@ FeatureSetStatus FeatureManager::SetPowerMode(PowerModeState mode, const AppConf
         !cfg.allowAllPowerModesOnBattery && !IsAcConnectedNow()) {
         return FeatureSetStatus::AcRequired;
     }
+
+    if (caps_.useThinkBookIts)
+        return RequestItsMode(mode) ? FeatureSetStatus::Ok : FeatureSetStatus::Failed;
 
     PowerModeState current = PowerModeState::Balance;
     GetPowerMode(current);

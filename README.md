@@ -122,6 +122,9 @@ NotificationDurationMs=1500
 NotificationPosition=1
 AllowAllPowerModesOnBattery=0
 SyncWindowsPowerMode=1
+ShowModeIcon=0
+BatteryDefault=-1
+ACDefault=-1
 OnboardingCompleted=1
 ```
 
@@ -129,6 +132,14 @@ OnboardingCompleted=1
 - `NotificationPosition`: `0` = Bottom Right, `1` = Bottom Center, `2` = Top Right, `3` = Top Center.
 
 ---
+
+## Tray power modes
+
+Right-click the icon on supported systems to switch modes or enable **Show mode on tray icon**. Q, B, P, E and C indicate Quiet, Balance, Performance, Extreme and Custom. A question mark means no confirmed reading. The original icon remains the default.
+
+**Battery default** and **Plugged-in default** start at **Unchanged**. A selection applies when that source becomes active, at startup, or when editing the active default. Manual overrides survive repeated power notifications. Only advertised menu choices can be applied. Battery restrictions still apply. The INI stores -1 for Unchanged, 0 for Quiet, 1 for Balance, 2 for Performance and 223 for Extreme.
+
+On identified ThinkBooks where GameZone cannot supply a mode, TrayLLT checks the modern LenovoProcessManagement PowerSlider interface (version 8192 or later). It watches registry changes and requests modes through the service. Extreme corresponds to Geek and may be rejected by the device. Leave that service running. The mappings follow [ThinkBook Toolkit](https://github.com/lhzlhz419/ThinkBookToolkit). Avoid running competing mode automation.
 
 ## Build from Source
 
