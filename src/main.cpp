@@ -268,6 +268,15 @@ void WatchSlider(AppState& app) {
         StopSliderWatch(app);
 }
 
+void RefreshHardwareListeners(AppState& app, bool driverReopened = false) {
+    const bool wasIts = app.features.Capabilities().useThinkBookIts;
+    app.features.DetectCapabilities();
+    WatchSlider(app);
+    if (!driverReopened && wasIts == app.features.Capabilities().useThinkBookIts) return;
+    app.listeners.Stop();
+    app.listeners.Start(app.hwnd, !app.features.Capabilities().useThinkBookIts);
+}
+
 // Opaque 5x7 glyphs remain distinct at small notification-area sizes.
 HICON MakeModeIcon(int mode) {
     struct Glyph { DWORD color; BYTE rows[7]; };
@@ -867,6 +876,9 @@ void HandleMenuCommand(AppState& app, UINT cmdId) {
         case IDM_MODE_INFO: {
             wchar_t text[512]{};
             app.features.DescribePowerMode(text, 512);
+            wcscat_s(text, 512, app.features.Capabilities().useThinkBookIts
+                ? L"\r\nEnergyDrv key listener: off (Lenovo handles Fn+Q)"
+                : L"\r\nEnergyDrv key listener: enabled");
             MessageBoxW(app.hwnd, text, L"TrayLLT - Power mode diagnostics", MB_OK | MB_ICONINFORMATION);
             return;
         }
@@ -1385,13 +1397,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         auto& a = *static_cast<AppState*>(user);
         const bool wasOpen = a.driver.IsConnected();
         const bool ok = wasOpen || a.driver.Open();
-        a.features.DetectCapabilities();
-        WatchSlider(a);
+        RefreshHardwareListeners(a, !wasOpen && ok);
         a.engine.SyncStateNow();
-        if (!wasOpen && ok) {
-            a.listeners.Stop();
-            a.listeners.Start(a.hwnd);
-        }
         RefreshSnapshotAndFlyout(a);
         UpdateTrayIcon(a, true);
         return ok;
@@ -1431,8 +1438,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     };
     ob.onSoftwareChanged = [](void* user) {
         auto& a = *static_cast<AppState*>(user);
-        a.features.DetectCapabilities();
-        WatchSlider(a);
+        RefreshHardwareListeners(a);
         RefreshSnapshotAndFlyout(a);
         UpdateTrayIcon(a, true);
     };
@@ -1456,7 +1462,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
 
     app.engine.Start(app.hwnd, app.cfg);
     app.kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, hInstance, 0);
-    app.listeners.Start(app.hwnd);
+    app.listeners.Start(app.hwnd, !app.features.Capabilities().useThinkBookIts);
     WatchSlider(app);
     UpdateTrayIcon(app, false);
     ApplySource(app);
